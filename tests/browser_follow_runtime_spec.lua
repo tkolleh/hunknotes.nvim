@@ -18,6 +18,7 @@ describe("hunknotes browser Stage 5 follow runtime", function()
   local task_sequence
   local follow_calls
   local follow_impl
+  local notifications
   local goto_calls
   local engine_goto
 
@@ -66,6 +67,7 @@ describe("hunknotes browser Stage 5 follow runtime", function()
     tasks = {}
     task_sequence = 0
     follow_calls = {}
+    notifications = {}
     goto_calls = 0
     follow_impl = function(tabpage, note, opts)
       follow_calls[#follow_calls + 1] = { tabpage = tabpage, note = note, opts = opts }
@@ -104,6 +106,9 @@ describe("hunknotes browser Stage 5 follow runtime", function()
           return follow_impl(...)
         end
         return note_actions.follow(...)
+      end,
+      notify = function(message)
+        notifications[#notifications + 1] = message
       end,
     }))
 
@@ -296,6 +301,36 @@ describe("hunknotes browser Stage 5 follow runtime", function()
 
     assert.are.same(0, goto_calls)
     assert.are.same(dock_window(), vim.api.nvim_get_current_win())
+    assert.is_false(browser.snapshot(scope).state.follow_suppressed)
+  end)
+
+  it("keeps expected auto-follow misses silent and clears suppression", function()
+    follow_impl = function(tabpage, note, opts)
+      follow_calls[#follow_calls + 1] = { tabpage = tabpage, note = note, opts = opts }
+      return nil, "file not in the review: lua/diffnotes/init.lua"
+    end
+    dock()
+    move(2)
+    advance(150)
+
+    assert.are.same(1, #follow_calls)
+    assert.are.same(0, #notifications)
+    assert.is_false(browser.snapshot(scope).state.follow_suppressed)
+    assert.are.same(dock_window(), vim.api.nvim_get_current_win())
+    assert.are.same(opened.list_buf, vim.api.nvim_get_current_buf())
+  end)
+
+  it("still reports unexpected auto-follow failures", function()
+    follow_impl = function(tabpage, note, opts)
+      follow_calls[#follow_calls + 1] = { tabpage = tabpage, note = note, opts = opts }
+      return nil, "injected unexpected failure"
+    end
+    dock()
+    move(2)
+    advance(150)
+
+    assert.are.same(1, #follow_calls)
+    assert.are.same("injected unexpected failure", notifications[#notifications])
     assert.is_false(browser.snapshot(scope).state.follow_suppressed)
   end)
 

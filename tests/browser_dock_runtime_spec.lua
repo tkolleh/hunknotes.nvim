@@ -43,6 +43,10 @@ describe("hunknotes browser Stage 5 dock runtime", function()
     return nil
   end
 
+  local function preview_lines()
+    return vim.api.nvim_buf_get_lines(opened.preview_buf, 0, -1, false)
+  end
+
   before_each(function()
     browser.reset()
     session.reset()
@@ -90,7 +94,8 @@ describe("hunknotes browser Stage 5 dock runtime", function()
     assert.are.same(2, #docked2.state.docks)
     assert.are.same(opened.list_buf, docked1.list_buf)
     assert.are.same(opened.list_buf, docked2.list_buf)
-    assert.are.same(opened.compose_buf, docked2.compose_buf)
+    assert.are.same(opened.preview_buf, docked2.preview_buf)
+    assert.is_nil(docked2.compose_buf)
     assert.are.not_same(dock_snapshot(tab1).list_win, dock_snapshot(tab2).list_win)
 
     vim.api.nvim_set_current_win(dock_snapshot(tab1).list_win)
@@ -102,6 +107,30 @@ describe("hunknotes browser Stage 5 dock runtime", function()
 
     assert.are.same(tab2, vim.api.nvim_get_current_tabpage())
     assert.are.same(opened.list_buf, vim.api.nvim_win_get_buf(dock_snapshot(tab1).list_win))
+  end)
+
+  it("refreshes the shared preview when focus enters another dock list", function()
+    local tab1 = new_review("preview-1", "left")
+    local tab2 = new_review("preview-2", "right")
+    assert(browser.dock(scope, tab1))
+    assert(browser.dock(scope, tab2))
+    local dock1 = dock_snapshot(tab1)
+    local dock2 = dock_snapshot(tab2)
+
+    vim.api.nvim_set_current_win(dock1.list_win)
+    vim.api.nvim_win_set_cursor(dock1.list_win, { 2, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = opened.list_buf })
+    assert.are.same({ "note newer" }, preview_lines())
+
+    vim.api.nvim_set_current_win(dock2.list_win)
+    vim.api.nvim_win_set_cursor(dock2.list_win, { 3, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = opened.list_buf })
+    assert.are.same({ "note older" }, preview_lines())
+
+    -- A window switch changes the focused selection but fires no CursorMoved.
+    vim.api.nvim_set_current_win(dock1.list_win)
+    assert.are.same("newer", browser.selected_note(scope, dock1.list_win).id)
+    assert.are.same({ "note newer" }, preview_lines())
   end)
 
   it("does not let another project claim an already-docked review tab", function()
@@ -196,7 +225,8 @@ describe("hunknotes browser Stage 5 dock runtime", function()
     local generation = docked.state.generation
     vim.api.nvim_set_current_win(dock_snapshot(tab).list_win)
     assert(browser.dispatch(scope, { kind = "compose_at_note", note = notes[1] }))
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "unsaved", "body" })
+    local draft = browser.snapshot(scope).compose_buf
+    vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "unsaved", "body" })
     assert(browser.dispatch(scope, { kind = "draft_changed", body = "unsaved\nbody" }))
 
     local closed, err = browser.review_closed(scope, tab)
@@ -205,15 +235,16 @@ describe("hunknotes browser Stage 5 dock runtime", function()
     assert.are.same(generation, closed.state.generation)
     assert.are.same({}, closed.state.docks)
     assert.are.same("unsaved\nbody", closed.state.draft.body)
-    assert.are.same({ "unsaved", "body" }, vim.api.nvim_buf_get_lines(opened.compose_buf, 0, -1, false))
+    assert.are.same(draft, closed.compose_buf)
+    assert.are.same({ "unsaved", "body" }, vim.api.nvim_buf_get_lines(draft, 0, -1, false))
     assert.is_true(vim.api.nvim_buf_is_valid(opened.list_buf))
-    assert.is_true(vim.api.nvim_buf_is_valid(opened.compose_buf))
+    assert.is_true(vim.api.nvim_buf_is_valid(draft))
     assert.are.same(2, #closed.state.ordered_notes)
     assert.is_false(closed.state.home_visible)
 
     local reopened = assert(browser.dock(scope, tab))
     assert.are.same(opened.list_buf, reopened.list_buf)
-    assert.are.same(opened.compose_buf, reopened.compose_buf)
+    assert.are.same(draft, reopened.compose_buf)
     assert.are.same("unsaved\nbody", reopened.state.draft.body)
   end)
 end)

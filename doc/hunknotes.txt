@@ -111,11 +111,22 @@ The read-only list uses buffer-local normal-mode mappings:
     q             Close the notes browser without closing the review.
     g?            Show the live buffer-local key help.
 
-The compose buffer is modifiable and starts in Insert mode. `:w` saves through
-`BufWriteCmd`; normal-mode `<Esc>` cancels the draft and restores list focus.
-An empty save is rejected and leaves the draft open. Cancelling never writes to
-storage. Add preserves the captured target; edit changes only the body and
-modification time. Visible list and mark updates follow durable success.
+The right-most compose pane alternates between two buffers in one window.
+While idle it shows a read-only preview of the complete text of the note
+highlighted in the list; the header row shows `No note selected`. `j`/`k`
+refreshes the preview, and it never truncates or reformats multiline text.
+
+`i` and `e` swap in a fresh editable draft buffer. Compose starts in Insert
+mode. `:w` saves through `BufWriteCmd` and restores the preview. Leaving the
+draft buffer saves a dirty draft automatically and closes it without a prompt;
+empty drafts and unchanged edits close silently with no durable write.
+Normal-mode `<Esc>` abandons the draft without writing (press once to leave
+Insert, again to abandon), and `q` (browser close) abandons a live draft.
+Closing a review keeps a live draft hidden; re-docking the same project shows
+it again. An empty `:w` is rejected and leaves the draft open. Add preserves
+the captured target; edit changes only the body and modification time. Visible
+list and mark updates follow durable success. The preview carries only the
+General mappings; draft mappings appear while a draft is live.
 
 Docking and cursor-follow are enabled by default. Follow waits 150 ms, runs only
 in the actual focused dock list, and never reads DuckDB on cursor movement.
@@ -127,9 +138,12 @@ Configure them through `setup()`:
         dock = true,
         follow = true,
         follow_debounce_ms = 150,
+        preview = true,
       },
     })
 <
+Set `preview = false` to keep the compose pane on the `No note selected`
+placeholder at rest; drafts still work unchanged.
 
 ==============================================================================
 5. Export format                                                *hunknotes-export*
