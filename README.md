@@ -49,7 +49,23 @@ The list has buffer-local normal-mode mappings:
 | `g?` | Live key help |
 
 Compose starts in Insert mode; `:w` saves through `BufWriteCmd`, and
-normal-mode `<Esc>` cancels without writing. Empty saves leave the draft open.
+normal-mode `<Esc>` abandons without writing (press once to leave Insert, again
+to abandon). Empty saves leave the draft open.
+
+The right-most pane alternates between two buffers inside the same window:
+
+- **Preview (idle, read-only)** — the complete text of the note highlighted in
+  the list. `j`/`k` refreshes it; the header row shows `No note selected`.
+  The preview never truncates or reformats the stored multiline text.
+- **Draft (`i`/`e`, editable)** — a fresh buffer created for each interaction.
+  `:w` saves and returns to the preview; leaving the draft automatically saves
+  a dirty draft and closes it without a prompt, while empty drafts and
+  unchanged edits close silently with no write. Normal-mode `<Esc>` and closing
+  the browser (`q`) abandon a live draft without saving. Closing a review keeps
+  a live draft hidden; re-docking shows it again.
+
+The preview carries only the General mappings; draft mappings appear while a
+draft is live.
 
 Each row shows the note's line/range and its **origin short sha** — the
 branch/commit the note was captured in, stored on the note itself. Notes added
@@ -65,9 +81,13 @@ require("hunknotes").setup({
     dock = true,
     follow = true,
     follow_debounce_ms = 150,
+    preview = true,
   },
 })
 ```
+
+Set `preview = false` to keep the compose pane on the `No note selected`
+placeholder at rest; drafts still work unchanged.
 
 ## Storage & data safety
 

@@ -17,6 +17,7 @@ M.defaults = {
     dock = true,
     follow = true,
     follow_debounce_ms = 150,
+    preview = true,
     keys = {
       close = "q",
       reload = "R",

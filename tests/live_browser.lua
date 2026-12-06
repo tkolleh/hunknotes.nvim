@@ -71,8 +71,10 @@ local function invoke(buf, lhs)
 end
 
 local function save_compose(opened, lines)
-  vim.api.nvim_set_current_win(opened.compose_win)
-  vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, lines)
+  local snapshot = browser.snapshot(opened.state.scope)
+  assert(snapshot.compose_buf, "no live compose draft")
+  vim.api.nvim_set_current_win(snapshot.compose_win)
+  vim.api.nvim_buf_set_lines(snapshot.compose_buf, 0, -1, false, lines)
   vim.cmd("write")
   vim.wait(20)
 end
@@ -167,13 +169,20 @@ if not opened then
   error("live browser could not open")
 end
 ok(vim.api.nvim_buf_is_valid(opened.list_buf), "list buffer is valid")
-ok(vim.api.nvim_buf_is_valid(opened.compose_buf), "compose buffer is valid")
+ok(opened.compose_buf == nil, "no draft buffer exists while idle")
+ok(vim.api.nvim_buf_is_valid(opened.preview_buf), "preview buffer is valid")
 ok(vim.api.nvim_win_is_valid(opened.list_win), "list split is valid")
 ok(vim.api.nvim_win_is_valid(opened.compose_win), "compose split is valid")
+ok(vim.api.nvim_win_get_buf(opened.compose_win) == opened.preview_buf,
+  "idle compose pane shows the preview buffer")
 ok(vim.api.nvim_get_option_value("modifiable", { buf = opened.list_buf }) == false,
   "list is read-only")
-ok(vim.api.nvim_get_option_value("modifiable", { buf = opened.compose_buf }) == true,
-  "compose is modifiable")
+ok(vim.api.nvim_get_option_value("modifiable", { buf = opened.preview_buf }) == false,
+  "preview is read-only")
+ok(vim.api.nvim_get_option_value("filetype", { buf = opened.preview_buf }) == "hunknotes-preview",
+  "preview carries the minimal plugin filetype")
+ok(table.concat(vim.api.nvim_buf_get_lines(opened.preview_buf, 0, -1, false), "\n") == note.text,
+  "preview renders the highlighted note's complete text")
 ok(opened.context and opened.context.tabpage == tab, "diff context is captured with the runtime")
 
 local lines = vim.api.nvim_buf_get_lines(opened.list_buf, 0, -1, false)
@@ -211,13 +220,23 @@ opened = assert(browser.open(scope, nil, {
 assert(select_note(opened, scope, note.id))
 focus_diff(tab, snapshot.left_buf, 1)
 vim.api.nvim_set_current_win(opened.list_win)
+vim.api.nvim_exec_autocmds("CursorMoved", { buffer = opened.list_buf })
 invoke(opened.list_buf, "i")
 local drafting = browser.snapshot(scope)
 ok(drafting.state.draft and vim.deep_equal(drafting.state.draft.anchor, note.target),
   "i on a note reuses its exact target")
-invoke(opened.compose_buf, "<Esc>")
-ok(browser.snapshot(scope).state.draft == nil and store.count(scope.key) == 1,
-  "compose cancel performs no durable write")
+ok(drafting.compose_buf ~= nil and vim.api.nvim_buf_is_valid(drafting.compose_buf),
+  "i creates a live draft buffer")
+ok(vim.api.nvim_win_get_buf(drafting.compose_win) == drafting.compose_buf,
+  "the live draft replaces the preview in the compose pane")
+ok(table.concat(vim.api.nvim_buf_get_lines(drafting.preview_buf, 0, -1, false), "\n") == note.text,
+  "preview stays frozen while the draft is live")
+invoke(drafting.compose_buf, "<Esc>")
+local cancelled = browser.snapshot(scope)
+ok(cancelled.state.draft == nil and cancelled.compose_buf == nil and store.count(scope.key) == 1,
+  "compose cancel performs no durable write and closes the draft")
+ok(vim.api.nvim_win_get_buf(cancelled.compose_win) == cancelled.preview_buf,
+  "cancel restores the preview buffer")
 
 -- With no note under the cursor, i captures the real left-pane cursor target.
 focus_diff(tab, snapshot.left_buf, 2)
@@ -238,6 +257,14 @@ ok(added ~= nil and store.count(scope.key) == 2, ":w saves a multiline browser d
 if not added then
   error("live browser requires the compose-added note")
 end
+assert(select_note(opened, scope, added.id))
+vim.api.nvim_exec_autocmds("CursorMoved", { buffer = opened.list_buf })
+local preview_after_save = browser.snapshot(scope)
+ok(preview_after_save.compose_buf == nil
+  and vim.api.nvim_win_get_buf(preview_after_save.compose_win) == preview_after_save.preview_buf,
+  ":w deletes the draft and restores the preview")
+ok(table.concat(vim.api.nvim_buf_get_lines(preview_after_save.preview_buf, 0, -1, false), "\n")
+  == added.text, "preview follows j/k and renders the complete multiline draft text")
 
 -- Edit keeps identity/target and persists the complete replacement body.
 assert(select_note(opened, scope, added.id))
@@ -318,17 +345,21 @@ opened = assert(browser.open(scope, nil, {
 assert(select_note(opened, scope, note.id))
 invoke(opened.list_buf, "i")
 save_compose(opened, { "must remain a draft" })
+local failed_draft = browser.snapshot(scope).compose_buf
 ok(browser.snapshot(scope).state.draft ~= nil and store.count(scope.key) == 1
-  and vim.api.nvim_buf_get_lines(opened.compose_buf, 0, -1, false)[1] == "must remain a draft",
+  and vim.api.nvim_buf_get_lines(failed_draft, 0, -1, false)[1] == "must remain a draft",
   "failed durable save preserves the live draft and cache")
-invoke(opened.compose_buf, "<Esc>")
+invoke(failed_draft, "<Esc>")
 opened = browser.snapshot(scope)
+ok(opened.compose_buf == nil and vim.api.nvim_win_get_buf(opened.compose_win) == opened.preview_buf,
+  "Esc after a failed save closes the draft and restores the preview")
 
 local first_generation = opened.state.generation
+local preview_before_close = opened.preview_buf
 local closed = browser.close(scope)
 ok(closed and closed.state.generation == first_generation + 1, "close advances the browser generation")
 ok(diff.get_session(tab) ~= nil, "browser close preserves the real review")
-ok(not vim.api.nvim_buf_is_valid(opened.compose_buf), "close wipes the compose buffer")
+ok(not vim.api.nvim_buf_is_valid(preview_before_close), "close wipes the preview buffer")
 
 local reopened, reopen_err = browser.open(scope)
 ok(reopened ~= nil, "browser reopens from the same scope: " .. tostring(reopen_err))
@@ -470,7 +501,8 @@ ok(browser.snapshot(scope).state.pending_follow == nil
 -- shared compose body survive both review closures and a later real reopen.
 assert(select_dock_note(scope, handoff_tab, note.id))
 assert(browser.dispatch(scope, { kind = "compose_at_note", note = note }))
-vim.api.nvim_buf_set_lines(home.compose_buf, 0, -1, false, { "live unsaved", "draft body" })
+local live_draft = browser.snapshot(scope).compose_buf
+vim.api.nvim_buf_set_lines(live_draft, 0, -1, false, { "live unsaved", "draft body" })
 assert(browser.dispatch(scope, { kind = "draft_changed", body = "live unsaved\ndraft body" }))
 local close_generation = browser.snapshot(scope).state.generation
 vim.api.nvim_set_current_tabpage(handoff_tab)
@@ -483,19 +515,26 @@ ok(preserved.state.lifecycle == "open" and #preserved.state.docks == 0
   and #preserved.state.ordered_notes == 2
   and preserved.state.draft.body == "live unsaved\ndraft body"
   and vim.api.nvim_buf_is_valid(home_buf)
-  and vim.api.nvim_buf_is_valid(home.compose_buf)
+  and vim.api.nvim_buf_is_valid(preserved.preview_buf)
+  and vim.api.nvim_buf_is_valid(live_draft)
+  and #vim.fn.win_findbuf(live_draft) == 0
   and not preserved.state.home_visible,
-  "review close preserves notes, scope, generation, buffers, and unsaved draft")
+  "review close preserves notes, scope, generation, buffers, and unsaved draft hidden")
 
 vim.cmd("HunkNotes open")
 vim.cmd("HunkNotes")
 local reopened_dock = assert(browser.snapshot(scope))
-ok(reopened_dock.list_buf == home_buf and reopened_dock.compose_buf == home.compose_buf
+local reopened_compose
+for _, dock in ipairs(reopened_dock.docks) do
+  reopened_compose = dock.compose_win
+end
+ok(reopened_dock.list_buf == home_buf and reopened_dock.compose_buf == live_draft
   and reopened_dock.state.draft.body == "live unsaved\ndraft body"
   and #reopened_dock.state.ordered_notes == 2
-  and table.concat(vim.api.nvim_buf_get_lines(home.compose_buf, 0, -1, false), "\n")
+  and vim.api.nvim_win_get_buf(reopened_compose) == live_draft
+  and table.concat(vim.api.nvim_buf_get_lines(live_draft, 0, -1, false), "\n")
     == "live unsaved\ndraft body",
-  "real review reopen reuses the preserved browser and compose body")
+  "real review reopen reuses the preserved browser and re-docks the live draft")
 
 diff.close()
 browser.reset()

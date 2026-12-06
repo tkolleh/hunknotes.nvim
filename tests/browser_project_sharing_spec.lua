@@ -160,7 +160,8 @@ describe("hunknotes project-shared browser runtime", function()
     -- Compose focuses the dock's own compose window, not the home one.
     local docked = browser.snapshot(main).docks[1]
     vim.api.nvim_set_current_win(docked.compose_win)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "durable shared" })
+    local draft = browser.snapshot(main).compose_buf
+    vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "durable shared" })
     vim.cmd("write")
     vim.wait(20)
 
@@ -190,7 +191,8 @@ describe("hunknotes project-shared browser runtime", function()
       target = require("hunknotes.model").target_line("a.lua", "left", 4),
     }))
     vim.api.nvim_set_current_win(opened.compose_win)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "home add" })
+    local draft = browser.snapshot(main).compose_buf
+    vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "home add" })
     vim.cmd("write")
     vim.wait(20)
 

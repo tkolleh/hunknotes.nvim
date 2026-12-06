@@ -1,0 +1,1269 @@
+-- allium: 3
+-- hunknotes-compose.allium
+--
+-- Behavioural specification for hunknotes.nvim's two-buffer compose pane:
+-- the project-shared notes browser's right-most pane alternates between a
+-- read-only preview buffer (full text of the highlighted note, refreshed on
+-- list cursor movement) and an ephemeral editable draft buffer (created by
+-- `i`/`e`, then closed on every exit path).
+--
+-- Draft exit semantics (grilled and confirmed):
+--   - :w saves and closes; focus returns to the list.
+--   - Leaving the draft buffer (BufLeave) saves and closes a dirty draft
+--     without prompting; empty drafts and unchanged edits close silently
+--     with no durable write. A leave-triggered save never hijacks focus.
+--   - <Esc> abandons and closes without saving, even when dirty.
+--   - q (browser close) abandons and closes without saving, even when
+--     dirty; disposal then discards the draft.
+--   - Review close preserves a live draft and its hidden buffer; only save,
+--     abandon, or browser disposal closes a draft.
+--   - Explicit close paths (:w, <Esc>, q, disposal) suppress the leave-save
+--     handler, so abandoning never saves during window teardown.
+--
+-- Source: the hunknotes browser implementation (lua/hunknotes/browser.lua,
+-- compose.lua, notes.lua) and the two-buffer compose research (Neovim window
+-- buffer swapping semantics, echasnovski plugin patterns, community
+-- recommendations).
+--
+-- The specification covers durable note identity and targets, browser
+-- ordering and selection, compose draft lifecycle across two buffers,
+-- preview-follows-cursor rendering, save/edit/cancel flows, review docks and
+-- follow, disposal, persistence across review closure, project-wide confirmed
+-- clear, and the command boundary. It deliberately excludes SQL, DuckDB
+-- process management, extmark layout, exact split geometry, and other
+-- implementation mechanics. Mutation rules describe successful durable
+-- mutations; the surfaces require failures to leave visible state unchanged
+-- and to be reported.
+--
+-- Neovim facts this specification encodes:
+--   - One window may show exactly one buffer; nvim_win_set_buf swaps buffers
+--     without changing window geometry or window-local options.
+--   - Deleting a buffer that is displayed in a window closes that window
+--     (:h :bdelete, nvim_buf_delete has :bwipeout semantics), so every
+--     draft-buffer deletion must first re-point its windows at the preview
+--     buffer (swap before delete). A delete that could run during a redraw
+--     or a BufHidden/BufWinLeave callback is deferred with vim.schedule to
+--     avoid E937 ("attempt to delete a buffer that is in use").
+--   - Buffer-local autocmds and keymaps disappear with their buffer; draft
+--     bindings never leak onto the preview buffer.
+--   - CursorMoved fires on every j/k and cannot be skipped with :noautocmd,
+--     so the cursor-move handler must stay O(1).
+-- Pattern precedent (research-verified against primary sources):
+--   - mini.pick (echasnovski) swaps a fresh scratch preview buffer into its
+--     single window on every j/k, relying on bufhidden=wipe for cleanup.
+--   - mini.files swaps its window's buffers under noautocmd and unsets the
+--     buffer before deleting it; mini.bufremove's "unshow, then delete"
+--     order is the canonical safe disposal.
+--   - Community pickers (telescope, fzf-lua, trouble, neo-tree, grug-far)
+--     keep preview content in plugin-owned scratch buffers and debounce or
+--     schedule per-move renders; buffer ids are treated as throwaway.
+
+enum Side { left | right }
+
+-- An immutable value-like anchor. It has no hunk or commit identity: the
+-- note's optional origin metadata carries commit identity, while the anchor
+-- identifies only a file, line, or range.
+entity NoteTarget {
+    kind: file | line | range
+    path: String
+    side: Side?
+    line_start: Integer?
+    line_end: Integer?
+
+    invariant AnchorShapeMatchesKind {
+        (kind = file implies side = null and line_start = null and line_end = null)
+        and (kind = line implies side != null and line_start != null and line_end = null)
+        and (kind = range implies side != null and line_start != null and line_end != null)
+    }
+
+    invariant AnchorLinesArePositiveAndOrdered {
+        (line_start != null implies line_start >= 1)
+        and (line_end != null implies line_start != null and line_end >= line_start)
+    }
+}
+
+-- Project is the canonical identity of one Git repository's note database.
+-- project_id is filename-safe and stable across branches, commits, review
+-- modes, review tabs, and restarts. Worktrees of one repository share one
+-- project; unrelated roots and clones never merge.
+entity Project {
+    project_id: String
+    root: String
+
+    notes: Note with project = this
+    browsers: NotesBrowser with project = this
+
+    invariant ProjectIdIsNonEmpty {
+        project_id != ""
+    }
+}
+
+entity Note {
+    id: String
+    project: Project
+    target: NoteTarget
+    author: String
+    text: String
+    created_at: Timestamp
+    modified_at: Timestamp?
+    resolved: Boolean
+    -- Informational origin metadata only. Origin fields are written once at
+    -- creation, preserved by edit and resolve, and never participate in the
+    -- database filename, cache key, read predicate, or visibility.
+    origin_branch: String?
+    origin_commit_oid: String?
+    origin_commit_sha: String?
+
+    invariant ModificationDoesNotPrecedeCreation {
+        modified_at != null implies modified_at >= created_at
+    }
+}
+
+-- ordered_notes is the browser's complete ordered projection of project.notes.
+-- Row selection is positional over this list. A closed browser may hold a
+-- stale projection until reopened.
+entity NotesBrowser {
+    project: Project
+    lifecycle: open | closed
+    generation: Integer
+    ordered_notes: List<Note>
+    home_visible: Boolean
+    detail_visible: Boolean
+    list_has_focus: Boolean
+    follow_suppressed: Boolean
+    pending_follow: Note?
+    follow_due_at: Timestamp?
+
+    docks: ReviewDock with browser = this
+    draft: ComposeDraft with browser = this
+    preview: ComposePreview with browser = this
+    windows: ComposeWindow with browser = this
+
+    is_docked: docks.count > 0
+
+    invariant OpenBrowserRowsMatchProject {
+        lifecycle = open implies
+            (ordered_notes.count = project.notes.count
+            and ordered_notes.all(n => n.project = project)
+            and project.notes.all(n => n in ordered_notes))
+    }
+}
+
+-- Existence means the dock is attached. review_tab is the engine's stable tab
+-- identity, not a project identity; one browser may dock in several tabs.
+entity ReviewDock {
+    browser: NotesBrowser
+    review_tab: String
+}
+
+-- A draft reuses an existing note's target or a newly resolved diff target.
+-- editing_note is absent for add and present for edit. Target, project, and
+-- origin cannot be changed by editing the body.
+--
+-- buffer is the ephemeral Neovim buffer handle the draft lives in. It is
+-- created fresh on every compose start and closed on every exit path; no
+-- draft buffer outlives its compose session.
+--
+-- is_dirty is the save-on-exit predicate: a draft is dirty exactly when it
+-- has a non-empty body that differs from the edited note's current text.
+-- Empty drafts and unchanged edits are never dirty, so leaving them closes
+-- without a durable write.
+entity ComposeDraft {
+    browser: NotesBrowser
+    anchor: NoteTarget
+    editing_note: Note?
+    body: String
+    buffer: Integer
+
+    is_dirty: body != "" and (editing_note = null or body != editing_note.text)
+
+    invariant EditDraftRetainsNoteProjectAndAnchor {
+        editing_note != null implies
+            (editing_note.project = browser.project and editing_note.target = anchor)
+    }
+}
+
+-- The read-only preview pane content. buffer is a stable Neovim buffer handle
+-- created when the browser opens (or reopens) and destroyed on disposal.
+-- shown_note is the note whose complete text the preview renders, or null for
+-- the no-selection placeholder.
+entity ComposePreview {
+    browser: NotesBrowser
+    buffer: Integer
+    shown_note: Note?
+
+    invariant PreviewNoteBelongsToProject {
+        shown_note != null implies shown_note.project = browser.project
+    }
+}
+
+-- Every compose pane (home window plus each dock's window) shows exactly the
+-- preview buffer while no draft is live and the live draft buffer while one
+-- is. Together these invariants mean a window can never display a buffer
+-- that is neither the live preview nor the live draft — the swap-before-delete
+-- constraint on draft disposal.
+entity ComposeWindow {
+    browser: NotesBrowser
+    review_tab: String?
+
+    -- The Neovim buffer handle currently displayed in this window.
+    shows: Integer
+
+    invariant IdleWindowShowsPreviewBuffer {
+        (not exists ComposeDraft{browser: browser}) implies
+            shows = ComposePreview{browser: browser}.buffer
+    }
+
+    invariant DraftWindowShowsDraftBuffer {
+        (exists ComposeDraft{browser: browser}) implies
+            shows = ComposeDraft{browser: browser}.buffer
+    }
+}
+
+contract NoteListPresentation {
+    order_notes: (notes: Set<Note>) -> List<Note>
+    row_text: (note: Note, width: Integer) -> String
+    row_strikethrough: (note: Note) -> Boolean
+
+    @invariant RecencyThenStableId
+        -- order_notes returns every input note exactly once, ordered by
+        -- modified_at ?? created_at descending, with id ascending as the
+        -- mandatory tiebreak. Resolved state never changes this ordering.
+
+    @invariant TargetAndOriginRowFormat
+        -- A line row is "n (origin_short_sha): excerpt"; a range uses
+        -- "first-last" and a file note uses "-" in place of n. The short sha
+        -- comes from the note's own origin_commit_sha; when it is absent the
+        -- row renders the literal "?" in the sha position. The excerpt is one
+        -- display-width-aware, dotted-truncated line within the supplied
+        -- width.
+
+    @invariant ResolvedRowsAreStruckThrough
+        -- row_strikethrough(note) is true exactly when note.resolved is true.
+}
+
+contract ComposePreviewRendering {
+    preview_text: (note: Note?) -> String
+
+    @invariant CompleteNoteTextNeverTruncated
+        -- The preview renders every line of the selected note's text, exactly
+        -- as stored. The list row may truncate to fit its width; the preview
+        -- never truncates.
+
+    @invariant NoSelectionRendersPlaceholder
+        -- preview_text(null) is the fixed no-selection placeholder. It never
+        -- renders the text of a previously selected note.
+
+    @invariant ReadOnlyPreviewIsNeverEditable
+        -- The preview buffer is never modifiable. TextChanged and draft
+        -- bindings attach only to a live draft buffer, so edits cannot land
+        -- in the preview.
+
+    @invariant PreviewRenderIsCacheOnly
+        -- preview_text reads only the browser's ordered projection. It never
+        -- performs a durable read, opens a database, or allocates windows.
+}
+
+contract DraftBufferLifecycle {
+    open_draft: (browser: NotesBrowser) -> Integer
+    close_draft: (browser: NotesBrowser) -> Boolean
+
+    @invariant DraftBufferIsEphemeral
+        -- Each i/e creates a fresh modifiable buffer carrying bufhidden=wipe
+        -- as the leak safety net. Every exit path closes it: :w saves and
+        -- closes, BufLeave saves a dirty draft and closes (empty or
+        -- unchanged drafts close without a durable write), and <Esc> or q
+        -- abandons without saving. No draft buffer outlives its compose
+        -- session.
+
+    @invariant SwapBeforeDelete
+        -- close_draft re-points every compose window at the preview buffer
+        -- BEFORE deleting the draft buffer, because deleting a displayed
+        -- buffer closes its windows. When the delete could run during a
+        -- redraw or a window/buffer-leave callback it is deferred with
+        -- vim.schedule to avoid E937.
+
+    @invariant SwapSuppressesForeignAutocmdNoise
+        -- The preview<->draft swap runs under noautocmd or reacts only to
+        -- its own buffer-local autocmds, so third-party BufEnter/BufLeave
+        -- handlers cannot interleave with a swap.
+
+    @invariant DraftBindingsDieWithBuffer
+        -- :w (BufWriteCmd), TextChanged/TextChangedI, and <Esc> are
+        -- buffer-local to the draft and disappear when it is deleted; they
+        -- are never attached to the preview buffer.
+}
+
+contract DiffNoteNavigation {
+    jump_to: (anchor: NoteTarget) -> Boolean
+
+    @invariant JumpIsAtomic
+        -- A successful jump selects the anchor's file and, for line and range
+        -- anchors, its side and first line. A failed jump leaves focus and
+        -- cursor unchanged.
+
+    @invariant StaleAnchorsAreNotRewritten
+        -- A missing file, pane, or line is reported as a stale location. The
+        -- stored anchor is never silently changed to make a jump succeed.
+}
+
+config {
+    dock_enabled: Boolean = true
+    follow_enabled: Boolean = true
+    follow_debounce: Duration = 150.milliseconds
+    preview_enabled: Boolean = true
+}
+
+-- Bare :HunkNotes creates the project's browser, reopens its closed browser,
+-- or focuses its already-open browser. The preview buffer exists for the
+-- whole open lifetime of the browser.
+rule OpeningNotesBrowser {
+    when: AuthorOpensNotesBrowser(author, project)
+    let existing = NotesBrowser{project: project}
+    requires: not exists existing
+    let preview_buffer = next_buffer()
+
+    ensures:
+        NotesBrowser.created(
+            project: project,
+            lifecycle: open,
+            generation: 1,
+            ordered_notes: order_notes(project.notes),
+            home_visible: true,
+            detail_visible: false,
+            list_has_focus: true,
+            follow_suppressed: false,
+            pending_follow: null,
+            follow_due_at: null
+        )
+        let browser = NotesBrowser{project: project}
+        ComposePreview.created(browser: browser, buffer: preview_buffer, shown_note: null)
+        ComposeWindow.created(browser: browser, review_tab: null, shows: preview_buffer)
+        NotesLoadRequested(project)
+}
+
+rule ReopeningNotesBrowser {
+    when: AuthorOpensNotesBrowser(author, project)
+    let browser = NotesBrowser{project: project}
+    requires: exists browser
+    requires: browser.lifecycle = closed
+
+    ensures:
+        browser.lifecycle = open
+        browser.generation = browser.generation + 1
+        browser.ordered_notes = order_notes(project.notes)
+        browser.home_visible = true
+        browser.list_has_focus = true
+        browser.follow_suppressed = false
+        browser.pending_follow = null
+        browser.follow_due_at = null
+        ComposePreview.created(browser: browser, buffer: next_buffer(), shown_note: null)
+        ComposeWindow.created(browser: browser, review_tab: null, shows: ComposePreview{browser: browser}.buffer)
+        NotesLoadRequested(project)
+}
+
+rule FocusingOpenNotesBrowser {
+    when: AuthorOpensNotesBrowser(author, project)
+    let browser = NotesBrowser{project: project}
+    requires: exists browser
+    requires: browser.lifecycle = open
+
+    ensures: NotesBrowserFocused(browser)
+}
+
+rule ApplyingLoadedNotes {
+    when: PersistentNotesLoaded(store, project)
+    ensures: NotesChanged(project)
+}
+
+rule ReloadingNotesBrowser {
+    when: AuthorReloadsNotesBrowser(author, browser)
+    requires: browser.lifecycle = open
+    ensures: NotesLoadRequested(browser.project)
+}
+
+-- All successful mutations emit NotesChanged only after their state change.
+-- The chained refresh therefore reads post-mutation values, including a newly
+-- assigned modified_at, and updates every open browser for that project.
+rule RefreshingOpenBrowsers {
+    when: NotesChanged(project)
+    for browser in project.browsers where lifecycle = open:
+        ensures: browser.ordered_notes = order_notes(project.notes)
+}
+
+-- After any project-wide change the preview re-renders its shown note so an
+-- edit, resolve, or delete elsewhere cannot leave stale preview text. The
+-- renderer re-resolves the list cursor positionally: a note deleted out from
+-- under the cursor yields the row's current note or the placeholder.
+rule RefreshingPreviewAfterNotesChanged {
+    when: NotesChanged(project)
+    for browser in project.browsers where lifecycle = open:
+        let preview = ComposePreview{browser: browser}
+        requires: exists preview
+        ensures: ComposePreviewRendered(browser, preview.shown_note)
+}
+
+-- The preview follows the list cursor only while no draft is live. During a
+-- draft the compose window shows the draft buffer, so cursor movement
+-- re-renders nothing (see the NotesBrowserView guarantee
+-- PreviewFrozenWhileDrafting). The header row selects no note: the preview
+-- renders the placeholder.
+rule RefreshingComposePreview {
+    when: AuthorMovesBrowserCursor(author, browser, note?)
+    requires: browser.lifecycle = open
+    requires: config.preview_enabled
+    requires: not exists ComposeDraft{browser: browser}
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        preview.shown_note = note
+        ComposePreviewRendered(browser, note)
+}
+
+-- The remaining quick-add commands use the same note and anchor invariants as
+-- compose. file supplies a file anchor; add supplies a line or range anchor.
+-- origin captures the current review origin when the quick add runs inside a
+-- review; outside a review it is absent and the note's origin fields stay
+-- empty.
+rule QuickAddingNote {
+    when: AuthorQuickAddsNote(author, project, note_id, target, text, origin?)
+    requires: text != ""
+
+    ensures:
+        let anchor = NoteTarget.created(
+            kind: target.kind,
+            path: target.path,
+            side: target.side,
+            line_start: target.line_start,
+            line_end: target.line_end
+        )
+        let note = Note.created(
+            id: note_id,
+            project: project,
+            target: anchor,
+            author: author,
+            text: text,
+            created_at: now,
+            modified_at: null,
+            resolved: false,
+            origin_branch: origin?.branch_name,
+            origin_commit_oid: origin?.commit_oid,
+            origin_commit_sha: origin?.commit_sha
+        )
+        NoteSaved(note)
+        NotesChanged(project)
+}
+
+-- i on an existing row always reuses that row's anchor, rather than resolving
+-- a possibly different diff cursor location. Each compose start mints a fresh
+-- draft buffer; the invariant DraftWindowShowsDraftBuffer re-points every
+-- compose window at it.
+rule StartingComposeAtNote {
+    when: AuthorStartsComposeAtNote(author, browser, note)
+    requires: browser.lifecycle = open
+    requires: note.project = browser.project
+    requires: not exists ComposeDraft{browser: browser}
+
+    ensures:
+        let draft = ComposeDraft.created(
+            browser: browser,
+            anchor: note.target,
+            editing_note: null,
+            body: "",
+            buffer: next_buffer()
+        )
+        for w in browser.windows:
+            w.shows = draft.buffer
+        ComposeFocused(browser)
+}
+
+rule StartingComposeAtDiffCursor {
+    when: AuthorStartsComposeAtCursor(author, browser, target)
+    requires: browser.lifecycle = open
+    requires: not exists ComposeDraft{browser: browser}
+
+    ensures:
+        let anchor = NoteTarget.created(
+            kind: target.kind,
+            path: target.path,
+            side: target.side,
+            line_start: target.line_start,
+            line_end: target.line_end
+        )
+        let draft = ComposeDraft.created(
+            browser: browser,
+            anchor: anchor,
+            editing_note: null,
+            body: "",
+            buffer: next_buffer()
+        )
+        for w in browser.windows:
+            w.shows = draft.buffer
+        ComposeFocused(browser)
+}
+
+-- Edit loads the note's complete multiline body into a fresh draft buffer.
+rule StartingNoteEdit {
+    when: AuthorStartsEditingNote(author, browser, note)
+    requires: browser.lifecycle = open
+    requires: note.project = browser.project
+    requires: not exists ComposeDraft{browser: browser}
+
+    ensures:
+        let draft = ComposeDraft.created(
+            browser: browser,
+            anchor: note.target,
+            editing_note: note,
+            body: note.text,
+            buffer: next_buffer()
+        )
+        for w in browser.windows:
+            w.shows = draft.buffer
+        ComposeFocused(browser)
+}
+
+-- Saving closes the draft: every compose window is re-pointed at the preview
+-- buffer and only then the draft (and its buffer) cease to exist. A saved add
+-- writes the note's origin fields once from the composing context: the docked
+-- review's origin when docked, or the project's current worktree origin
+-- (re-resolved at save time) for a home-browser add. When neither is
+-- resolvable the origin is absent and the fields stay empty.
+rule SavingNewDraft {
+    when: AuthorSavesNewDraft(author, browser, draft, origin?, note_id, generation)
+    requires: browser.lifecycle = open
+    requires: draft.browser = browser
+    requires: draft.editing_note = null
+    requires: draft.body != ""
+    requires: generation = browser.generation
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        let note = Note.created(
+            id: note_id,
+            project: browser.project,
+            target: draft.anchor,
+            author: author,
+            text: draft.body,
+            created_at: now,
+            modified_at: null,
+            resolved: false,
+            origin_branch: origin?.branch_name,
+            origin_commit_oid: origin?.commit_oid,
+            origin_commit_sha: origin?.commit_sha
+        )
+        for w in browser.windows:
+            w.shows = preview.buffer
+        not exists draft
+        NoteSaved(note)
+        NotesChanged(browser.project)
+}
+
+-- Editing changes only the body and modification time: the note's project,
+-- anchor, id, author, creation time, resolved state, and origin fields are
+-- preserved. The draft buffer is closed exactly like a saved add.
+rule SavingEditedDraft {
+    when: AuthorSavesEditedDraft(author, browser, draft, generation)
+    requires: browser.lifecycle = open
+    requires: draft.browser = browser
+    requires: draft.editing_note != null
+    requires: draft.body != ""
+    requires: generation = browser.generation
+    let note = draft.editing_note
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        note.text = draft.body
+        note.modified_at = now
+        for w in browser.windows:
+            w.shows = preview.buffer
+        not exists draft
+        NoteSaved(note)
+        NotesChanged(browser.project)
+}
+
+-- Normal-mode <Esc> is the explicit abandon path: it closes the draft without
+-- any durable write, even when the draft is dirty. The buffer swap and deletion
+-- order is identical to a save.
+rule CancellingCompose {
+    when: AuthorCancelsCompose(author, browser, draft)
+    requires: draft.browser = browser
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        for w in browser.windows:
+            w.shows = preview.buffer
+        not exists draft
+        ComposeCancelled(browser)
+}
+
+-- Leaving the draft buffer (BufLeave: focus moves to another buffer or
+-- window) saves and closes a dirty draft without prompting. The save is the
+-- same durable path as :w; a failed save keeps the draft open and is
+-- reported (see the surfaces). Focus proceeds to the author's destination:
+-- a leave-triggered save never redirects focus back to the list.
+rule LeavingDraftSavesNewNote {
+    when: AuthorLeavesDraftBuffer(author, browser, draft, origin?, note_id, generation)
+    requires: browser.lifecycle = open
+    requires: draft.browser = browser
+    requires: draft.is_dirty
+    requires: draft.editing_note = null
+    requires: generation = browser.generation
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        let note = Note.created(
+            id: note_id,
+            project: browser.project,
+            target: draft.anchor,
+            author: author,
+            text: draft.body,
+            created_at: now,
+            modified_at: null,
+            resolved: false,
+            origin_branch: origin?.branch_name,
+            origin_commit_oid: origin?.commit_oid,
+            origin_commit_sha: origin?.commit_sha
+        )
+        for w in browser.windows:
+            w.shows = preview.buffer
+        not exists draft
+        NoteSaved(note)
+        NotesChanged(browser.project)
+}
+
+rule LeavingDraftSavesEditedNote {
+    when: AuthorLeavesDraftBuffer(author, browser, draft, origin?, note_id, generation)
+    requires: browser.lifecycle = open
+    requires: draft.browser = browser
+    requires: draft.is_dirty
+    requires: draft.editing_note != null
+    requires: generation = browser.generation
+    let note = draft.editing_note
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        note.text = draft.body
+        note.modified_at = now
+        for w in browser.windows:
+            w.shows = preview.buffer
+        not exists draft
+        NoteSaved(note)
+        NotesChanged(browser.project)
+}
+
+-- Leaving an empty draft or an unchanged edit closes it silently with no
+-- durable write: there is no new content to persist. This is also the
+-- abandon-by-emptying path: clear the body and leave to discard a draft.
+rule LeavingCleanDraftClosesSilently {
+    when: AuthorLeavesDraftBuffer(author, browser, draft, origin?, note_id, generation)
+    requires: browser.lifecycle = open
+    requires: draft.browser = browser
+    requires: not draft.is_dirty
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        for w in browser.windows:
+            w.shows = preview.buffer
+        not exists draft
+        ComposeCancelled(browser)
+}
+
+rule RequestingNoteDeletion {
+    when: AuthorRequestsNoteDeletion(author, browser, note)
+    requires: browser.lifecycle = open
+    requires: note.project = browser.project
+
+    ensures: NoteDeletionConfirmationRequested(note)
+}
+
+rule DeletingConfirmedNote {
+    when: AuthorConfirmsNoteDeletion(author, browser, note, generation)
+    requires: browser.lifecycle = open
+    requires: note.project = browser.project
+    requires: generation = browser.generation
+
+    ensures:
+        not exists note
+        NotesChanged(browser.project)
+}
+
+rule TogglingNoteResolved {
+    when: AuthorTogglesNoteResolved(author, browser, note, generation)
+    requires: browser.lifecycle = open
+    requires: note.project = browser.project
+    requires: generation = browser.generation
+
+    ensures:
+        note.resolved = not note.resolved
+        note.modified_at = now
+        NotesChanged(browser.project)
+}
+
+rule JumpingToNote {
+    when: AuthorJumpsToNote(author, browser, note)
+    requires: browser.lifecycle = open
+    requires: note.project = browser.project
+
+    ensures:
+        browser.follow_suppressed = true
+        DiffJumpRequested(browser, note.target)
+}
+
+rule CompletingDiffJump {
+    when: DiffJumpCompleted(engine, browser)
+    requires: browser.lifecycle = open
+    ensures: browser.follow_suppressed = false
+}
+
+-- Cursor movement only replaces the pending follow and its due time. It does
+-- not request a durable load or perform a jump before the debounce expires.
+-- Preview rendering (RefreshingComposePreview) is the other cursor-move
+-- consequence; neither reads durable storage.
+rule SchedulingBrowserFollow {
+    when: AuthorMovesBrowserCursor(author, browser, note)
+    requires: browser.lifecycle = open
+    requires: config.follow_enabled
+    requires: browser.is_docked
+    requires: browser.list_has_focus
+    requires: not browser.follow_suppressed
+    requires: note in browser.ordered_notes
+
+    ensures:
+        browser.pending_follow = note
+        browser.follow_due_at = now + config.follow_debounce
+}
+
+rule FollowingBrowserSelection {
+    when: browser: NotesBrowser.follow_due_at <= now
+    requires: browser.lifecycle = open
+    requires: browser.pending_follow != null
+    requires: config.follow_enabled
+    requires: browser.is_docked
+    requires: browser.list_has_focus
+    requires: not browser.follow_suppressed
+
+    ensures:
+        browser.follow_suppressed = true
+        DiffJumpRequested(browser, browser.pending_follow.target)
+        browser.pending_follow = null
+        browser.follow_due_at = null
+}
+
+rule TogglingNoteDetail {
+    when: AuthorTogglesNoteDetail(author, browser)
+    requires: browser.lifecycle = open
+    ensures: browser.detail_visible = not browser.detail_visible
+}
+
+rule ShowingLiveBrowserHelp {
+    when: AuthorShowsBrowserHelp(author, browser)
+    requires: browser.lifecycle = open
+    ensures: BrowserHelpShown(browser)
+}
+
+-- Opening a review from the home browser transfers its visible presence to one
+-- dock in that review tab. Explicit docking does not implicitly close home.
+-- The new dock's compose window shows the preview buffer while idle.
+rule OpeningReviewFromBrowser {
+    when: DiffReviewOpenedFromBrowser(engine, browser, review_tab)
+    requires: browser.lifecycle = open
+    requires: config.dock_enabled
+    requires: not exists ReviewDock{review_tab: review_tab}
+    requires: not exists ComposeDraft{browser: browser}
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        ReviewDock.created(browser: browser, review_tab: review_tab)
+        ComposeWindow.created(browser: browser, review_tab: review_tab, shows: preview.buffer)
+        browser.home_visible = false
+}
+
+rule DockingBrowserToReview {
+    when: AuthorDocksNotesBrowser(author, browser, review_tab)
+    requires: browser.lifecycle = open
+    requires: config.dock_enabled
+    requires: not exists ReviewDock{review_tab: review_tab}
+    requires: not exists ComposeDraft{browser: browser}
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        ReviewDock.created(browser: browser, review_tab: review_tab)
+        ComposeWindow.created(browser: browser, review_tab: review_tab, shows: preview.buffer)
+}
+
+-- Docking while a draft is live gives the new dock's compose window the live
+-- draft buffer, so every window of the runtime keeps showing the same draft.
+rule DockingBrowserToReviewWhileDrafting {
+    when: AuthorDocksNotesBrowser(author, browser, review_tab)
+    requires: browser.lifecycle = open
+    requires: config.dock_enabled
+    requires: not exists ReviewDock{review_tab: review_tab}
+    let draft = ComposeDraft{browser: browser}
+    requires: exists draft
+
+    ensures:
+        ReviewDock.created(browser: browser, review_tab: review_tab)
+        ComposeWindow.created(browser: browser, review_tab: review_tab, shows: draft.buffer)
+}
+
+rule RevalidatingReviewDock {
+    when: DiffReviewWindowChanged(engine, review_tab)
+    let dock = ReviewDock{review_tab: review_tab}
+    requires: exists dock
+    ensures: DockRevalidationRequested(dock)
+}
+
+-- Review closure removes only its dock and its compose window. The browser,
+-- project, notes, preview, and any live draft (with its hidden buffer) remain
+-- available for a later review of the same project.
+rule ClosingReviewPreservesNotesBrowser {
+    when: DiffReviewClosed(engine, review_tab)
+    let dock = ReviewDock{review_tab: review_tab}
+    requires: exists dock
+
+    ensures:
+        for w in ComposeWindows where w.review_tab = review_tab:
+            not exists w
+        NotesBrowserPreservedAfterReviewClose(dock.browser)
+        not exists dock
+}
+
+-- q and list-buffer wipeout share one idempotent disposal path. Disposal
+-- bumps generation so late reads, writes, follows, and window callbacks
+-- cannot apply. Closing ABANDONS any live draft without saving, whether it
+-- is dirty or clean; the draft is discarded by disposal. Explicit close
+-- paths suppress the leave-save handler, so teardown never saves.
+rule ClosingNotesBrowser {
+    when: AuthorClosesNotesBrowser(author, browser)
+    requires: browser.lifecycle = open
+    ensures: BrowserDisposalRequested(browser)
+}
+
+rule WipingOutNotesBrowserList {
+    when: NotesBrowserListWipedOut(browser)
+    requires: browser.lifecycle = open
+    ensures: BrowserDisposalRequested(browser)
+}
+
+-- Disposal removes every compose window before deleting the preview buffer,
+-- and closes any live draft. A draft buffer that outlived a review close is
+-- disposed here, never earlier.
+rule DisposingNotesBrowser {
+    when: BrowserDisposalRequested(browser)
+    requires: browser.lifecycle = open
+    let draft = ComposeDraft{browser: browser}
+    let preview = ComposePreview{browser: browser}
+    requires: exists preview
+
+    ensures:
+        browser.lifecycle = closed
+        browser.generation = browser.generation + 1
+        browser.home_visible = false
+        browser.list_has_focus = false
+        browser.pending_follow = null
+        browser.follow_due_at = null
+        for w in browser.windows:
+            not exists w
+        not exists preview
+        if exists draft:
+            not exists draft
+        for dock in browser.docks:
+            not exists dock
+        NotesBrowserDisposed(browser)
+}
+
+-- Project clear is always an explicit confirmed action and removes the whole
+-- project's note set across every branch and commit. Closing a review or
+-- browser never removes a project or any of its notes.
+rule ClearingConfirmedProject {
+    when: AuthorConfirmsProjectClear(author, project)
+    ensures:
+        for note in project.notes:
+            not exists note
+        ProjectStorageReset(project)
+        NotesChanged(project)
+}
+
+rule CheckingHunkNotesHealth {
+    when: AuthorChecksHunkNotesHealth(author, project)
+    ensures: HunkNotesHealthReported(project)
+}
+
+invariant ProjectIdentityIsUnique {
+    for a in Projects:
+        for b in Projects:
+            a != b implies (a.project_id != b.project_id and a.root != b.root)
+}
+
+invariant NoteIdIsUnique {
+    for a in Notes:
+        for b in Notes:
+            a != b implies a.id != b.id
+}
+
+invariant OneBrowserPerProject {
+    for a in NotesBrowsers:
+        for b in NotesBrowsers:
+            a != b implies a.project != b.project
+}
+
+invariant OneDockPerReviewTab {
+    for a in ReviewDocks:
+        for b in ReviewDocks:
+            a != b implies a.review_tab != b.review_tab
+}
+
+invariant OneLiveDraftPerBrowser {
+    for a in ComposeDrafts:
+        for b in ComposeDrafts:
+            a != b implies a.browser != b.browser
+}
+
+invariant OnePreviewPerBrowser {
+    for a in ComposePreviews:
+        for b in ComposePreviews:
+            a != b implies a.browser != b.browser
+}
+
+actor DiffEngine {
+    identified_by: name
+    name: String
+}
+
+actor StorageEngine {
+    identified_by: name
+    name: String
+}
+
+actor Author {
+    identified_by: name
+    name: String
+}
+
+surface HunkNotesCommands {
+    facing author: Author
+    context project: Project
+
+    exposes:
+        project.project_id
+        project.root
+        project.notes
+
+    provides:
+        AuthorOpensNotesBrowser(author, project)
+        AuthorQuickAddsNote(author, project, note_id, target, text, origin?)
+        AuthorConfirmsProjectClear(author, project)
+        AuthorChecksHunkNotesHealth(author, project)
+
+    @guarantee BareCommandOpensBrowser
+        -- Bare :HunkNotes opens the project's notes browser. add and file
+        -- remain pane-anchored quick-add commands; export copies the
+        -- project's notes as Markdown.
+
+    @guarantee HealthCheckIsReadOnly
+        -- Diagnostics reports whether the storage executable and a trivial
+        -- query work. It does not create, migrate, clear, or repair a project
+        -- database.
+
+    @guarantee ClearIsProjectWideAndConfirmed
+        -- :HunkNotes clear asks for confirmation and then removes every note
+        -- of the project across all branches and commits. Visible notes
+        -- change only after the durable reset succeeds; a failure leaves the
+        -- database and the visible notes unchanged.
+}
+
+surface NotesBrowserView {
+    facing author: Author
+    context browser: NotesBrowser where lifecycle = open
+
+    exposes:
+        browser.ordered_notes
+        browser.detail_visible
+        browser.draft
+        browser.preview
+
+    provides:
+        AuthorStartsComposeAtNote(author, browser, note)
+            when note.project = browser.project
+        AuthorStartsComposeAtCursor(author, browser, target)
+        AuthorStartsEditingNote(author, browser, note)
+            when note.project = browser.project
+        AuthorSavesNewDraft(author, browser, draft, origin?, note_id, generation)
+            when draft.browser = browser and draft.editing_note = null
+                and draft.body != "" and generation = browser.generation
+        AuthorSavesEditedDraft(author, browser, draft, generation)
+            when draft.browser = browser and draft.editing_note != null
+                and draft.body != "" and generation = browser.generation
+        AuthorCancelsCompose(author, browser, draft)
+            when draft.browser = browser
+        AuthorRequestsNoteDeletion(author, browser, note)
+            when note.project = browser.project
+        AuthorConfirmsNoteDeletion(author, browser, note, generation)
+            when note.project = browser.project and generation = browser.generation
+        AuthorTogglesNoteResolved(author, browser, note, generation)
+            when note.project = browser.project and generation = browser.generation
+        AuthorJumpsToNote(author, browser, note)
+            when note.project = browser.project
+        AuthorMovesBrowserCursor(author, browser, note?)
+            when note = null or note in browser.ordered_notes
+        AuthorTogglesNoteDetail(author, browser)
+        AuthorReloadsNotesBrowser(author, browser)
+        AuthorShowsBrowserHelp(author, browser)
+        AuthorDocksNotesBrowser(author, browser, review_tab)
+        AuthorLeavesDraftBuffer(author, browser, draft, origin?, note_id, generation)
+            when draft.browser = browser and generation = browser.generation
+        AuthorClosesNotesBrowser(author, browser)
+        NotesBrowserListWipedOut(browser)
+
+    contracts:
+        fulfils NoteListPresentation
+        fulfils ComposePreviewRendering
+        fulfils DraftBufferLifecycle
+
+    @guarantee PositionalRowSelection
+        -- Each displayed row maps positionally to exactly one entry in
+        -- ordered_notes, so selection, edit, delete, resolve, jump, and
+        -- preview always operate on the note whose text and anchor were
+        -- displayed.
+
+    @guarantee ComposeAnchorSelection
+        -- The compose action uses the selected row's anchor when a row is
+        -- selected and otherwise captures the diff cursor's target. Edit
+        -- loads the full existing body and preserves identity, project,
+        -- origin, and anchor.
+
+    @guarantee PreviewFollowsSelection
+        -- While no draft is live, the preview pane renders the complete text
+        -- of the highlighted note and re-renders whenever the highlight
+        -- moves to a different note. The header row renders the
+        -- no-selection placeholder.
+
+    @guarantee PreviewShowsCompleteNoteText
+        -- The preview never truncates, ellipsizes, or reformats the note's
+        -- text; it renders every line exactly as stored.
+
+    @guarantee OneWindowTwoBuffers
+        -- The compose pane is one window that alternates between the
+        -- read-only preview buffer and the live draft buffer. Buffer swaps
+        -- reuse the window; they never create, close, or resize a split, so
+        -- the pane's geometry and window-local options are stable.
+
+    @guarantee SwapBeforeDelete
+        -- Every draft-buffer deletion follows a window swap to the preview
+        -- buffer. Deleting a buffer while it is displayed in a window would
+        -- close that window; the dispose, save, and cancel paths all obey
+        -- this order, the draft carries bufhidden=wipe as a leak safety
+        -- net, and a delete that could run during a redraw or window-leave
+        -- callback is deferred with vim.schedule (E937).
+
+    @guarantee SwapIsSideEffectScoped
+        -- Buffer swaps either run under noautocmd or rely solely on
+        -- buffer-local draft/preview autocmds, so third-party BufEnter/
+        -- BufLeave handlers cannot interleave with a swap.
+
+    @guarantee PreviewAndDraftCarryMinimalFiletype
+        -- Preview and draft buffers keep a minimal plugin filetype with no
+        -- heavy FileType autocmds, treesitter, or syntax setup: a non-empty
+        -- filetype on a swapped-in buffer can turn an O(1) swap into a
+        -- stall when per-line FileType autocommands run for every line
+        -- (mini.files issue #1151 measured >1 s).
+
+    @guarantee PreviewFrozenWhileDrafting
+        -- While a live draft exists, the compose window shows the draft
+        -- buffer and cursor movement never re-renders the preview. The
+        -- preview resumes following the cursor only after the draft closes.
+
+    @guarantee DraftSurvivesReviewClose
+        -- Closing a review removes its dock and compose window but keeps a
+        -- live draft and its (now hidden) buffer. Re-docking the same
+        -- project shows that draft again; only save, cancel, or browser
+        -- disposal closes it.
+
+    @guarantee EmptySaveKeepsDraftOpen
+        -- An explicit :w with an empty body is rejected: no note is written
+        -- and the draft stays live. Leaving an empty draft is different: it
+        -- closes silently without a durable write.
+
+    @guarantee LeaveSavesAndClosesDraft
+        -- Leaving the draft buffer saves and closes a dirty draft without
+        -- prompting: a new note is written for an add, or body and
+        -- modified_at for an edit. Empty drafts and unchanged edits close
+        -- without a durable write. A failed save keeps the draft open and
+        -- is reported; it never appears as a saved note.
+
+    @guarantee LeaveSaveDoesNotHijackFocus
+        -- A save triggered by leaving the draft buffer never redirects
+        -- focus: the author's window/buffer switch proceeds to its
+        -- destination. Only :w and <Esc> restore list focus.
+
+    @guarantee EscAbandonsWithoutSaving
+        -- Normal-mode <Esc> is the explicit abandon path: it closes the draft
+        -- without any durable write, even when dirty. Compose starts in Insert
+        -- mode, so the first <Esc> only leaves Insert and a second abandons.
+        -- To discard a draft without navigating away, clear its body and
+        -- leave, or press <Esc> twice.
+
+    @guarantee ClosingBrowserAbandonsDraft
+        -- q abandons any live draft without saving, whether dirty or clean,
+        -- and then disposes the browser. List-buffer wipeout is likewise a
+        -- plain disposal and never saves.
+
+    @guarantee ExplicitClosePathsSuppressLeaveSave
+        -- :w, <Esc>, q, and disposal suppress the leave-save handler, so
+        -- window teardown never triggers an accidental save. Only an
+        -- author's own navigation away from the draft buffer saves.
+
+    @guarantee PreviewRerendersOnDraftClose
+        -- After any draft close (save, leave, abandon, or browser close),
+        -- the preview re-renders from the list cursor's current row, not
+        -- from the note shown before the draft opened.
+
+    @guarantee CursorMovementIsCacheOnly
+        -- Cursor movement reads only the browser's existing ordered
+        -- projection. It arms follow and refreshes the preview without
+        -- performing a durable read, and it never re-renders the list rows
+        -- merely because the cursor moved.
+
+    @guarantee PreviewRenderingNeverBlocksNavigation
+        -- Preview re-rendering is bounded: it rewrites one small nofile
+        -- buffer and swaps no geometry. Rendering is skipped when the
+        -- highlighted note is unchanged, and it must never read durable
+        -- storage or re-render the list, so rapid j/k repetition cannot
+        -- lag or jitter.
+
+    @guarantee FollowIsDebouncedAndLoopSafe
+        -- Follow waits for config.follow_debounce, runs only in the current
+        -- dock's focused list, and is disabled by config.follow_enabled =
+        -- false. A newer movement replaces an older pending follow. An
+        -- already-current anchor is a no-op, and programmatic jumps cannot
+        -- retrigger follow.
+
+    @guarantee DurableMutationPrecedesVisibleMutation
+        -- Add, edit, delete, resolve, reload, and clear apply their visible
+        -- result only after the corresponding durable operation succeeds. A
+        -- failure is reported and never appears as an empty or updated
+        -- project.
+
+    @guarantee StaleCompletionCannotMutateBrowser
+        -- A completion carrying a superseded browser generation cannot
+        -- change notes, the ordered projection, drafts, previews, focus,
+        -- docks, or follow state.
+
+    @guarantee DeleteRequiresConfirmation
+        -- The delete action requests confirmation first. Cancellation
+        -- changes nothing; confirmation deletes only the selected note.
+
+    @guarantee LiveKeyHelp
+        -- Help lists the browser's currently active mappings, including
+        -- remapped, disabled, and context-dependent operations. The compose
+        -- window's help reflects the buffer it currently shows: draft
+        -- mappings during a draft, and no compose mappings over the preview.
+
+    @guarantee MutationsPreserveNoteOrigin
+        -- Adding a note writes its origin fields once from the composing
+        -- context — the docked review's origin, or the project's current
+        -- worktree origin for a home-browser add — and leaves them absent
+        -- when neither is resolvable. Editing, deleting, and resolving never
+        -- change a note's origin fields.
+
+    @guidance
+        -- Proposed default keys are i add, e edit, d delete, <CR> jump,
+        -- <Space> resolve, q close, p detail, R reload, and g? help.
+        --
+        -- Performance guidance from the two-buffer compose research
+        -- (verified against mini.pick/mini.files/mini.bufremove source,
+        -- Neovim docs and C source, and picker issue trackers):
+        --   - nvim_win_set_buf between two already-loaded nofile buffers is
+        --     O(1) bookkeeping plus one window redraw. Its real costs are
+        --     BufEnter/BufLeave autocmd execution, loading an unloaded
+        --     buffer, and window-option application; run the swap under
+        --     noautocmd (mini.files) or react only through buffer-local
+        --     autocmds, and never give the swapped buffers a filetype whose
+        --     FileType handlers cost per line.
+        --   - Re-rendering a small nofile buffer with nvim_buf_set_lines is
+        --     microsecond-scale; API changes coalesce into a single redraw
+        --     per event-loop tick, so a burst inside one CursorMoved
+        --     callback does not thrash the screen. Never force :redraw per
+        --     move (flicker precedent: context.vim).
+        --   - Render at most once per tick via vim.schedule plus a dirty
+        --     flag, and skip entirely when the highlighted note is
+        --     unchanged. If heavier preview content ever lands (syntax),
+        --     move to a 10-100 ms timer debounce/throttle, the community
+        --     norm (mini.pick 10 ms, fzf-lua 100 ms, core guidance:
+        --     throttle for cursor-move handlers).
+        --   - Fill the draft before showing it, swap the new buffer in
+        --     before deleting the old one, and reuse the fixed compose
+        --     window instead of creating splits: window reuse is the
+        --     non-flashy path (fzf-lua "ivy").
+        --   - The CursorMoved handler stays O(1): no I/O, no DuckDB reads,
+        --     no list re-render; it only arms follow and marks the preview
+        --     dirty.
+}
+
+surface DiffEngineClient {
+    facing engine: DiffEngine
+
+    provides:
+        DiffReviewOpenedFromBrowser(engine, browser, review_tab)
+        DiffReviewWindowChanged(engine, review_tab)
+        DiffReviewClosed(engine, review_tab)
+        DiffJumpCompleted(engine, browser)
+
+    contracts:
+        demands DiffNoteNavigation
+
+    @guarantee ReviewLifecycleIsObservable
+        -- Review-opened, review-window-changed, jump-completed, and
+        -- review-closed notifications carry enough identity to update the
+        -- correct browser dock without polling or redirecting another tab.
+
+    @guarantee DockSurvivesWindowChurn
+        -- Revalidation after engine window churn reattaches the project's
+        -- dock when its old window anchor disappears, without creating a
+        -- second dock for the same review tab.
+
+    @guarantee ReviewCloseDoesNotDeleteNotes
+        -- Closing a review detaches its dock but preserves the project,
+        -- browser, notes, preview, drafts, and their durable storage for
+        -- later reopening.
+}
+
+surface NoteStore {
+    facing store: StorageEngine
+    context project: Project
+
+    exposes:
+        project.project_id
+        project.root
+        project.notes
+
+    provides:
+        PersistentNotesLoaded(store, project)
+
+    @guarantee ProjectNotesSurviveProcessAndReviewRestart
+        -- Notes are durable independently of any browser or review process.
+        -- Reopening the same project after closing a review or restarting
+        -- the editor exposes the same notes, ids, anchors, timestamps,
+        -- origin metadata, and flags, regardless of the branch or commit
+        -- reviewed.
+
+    @guarantee OriginIsInformationalMetadata
+        -- branch_name, commit_oid, and commit_sha describe where a note was
+        -- captured. They never determine the database filename, the cache
+        -- key, the read predicate, or whether a note appears in a browser.
+
+    @guarantee OnlyConfirmedClearDeletesProjectData
+        -- Startup, review close, browser disposal, cleanup failure,
+        -- inactivity, and ordinary reads never delete notes. Only
+        -- AuthorConfirmsProjectClear deletes the project's durable data and
+        -- invalidates its read cache.
+}

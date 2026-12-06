@@ -17,8 +17,9 @@ local function invoke(buf, lhs)
 end
 
 local function save_compose(opened, lines)
+  local snapshot = browser.snapshot(opened.state.scope)
   vim.api.nvim_set_current_win(opened.compose_win)
-  vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, lines)
+  vim.api.nvim_buf_set_lines(snapshot.compose_buf, 0, -1, false, lines)
   vim.cmd("write")
   vim.wait(20)
 end
@@ -102,16 +103,17 @@ describe("hunknotes browser Stage 4 runtime", function()
     assert.are.same(dock_compose, vim.api.nvim_get_current_win())
 
     vim.api.nvim_set_current_win(dock_compose)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "first line", "second line" })
+    vim.api.nvim_buf_set_lines(drafting.compose_buf, 0, -1, false, { "first line", "second line" })
     vim.cmd("write")
     vim.wait(20)
     local saved = browser.snapshot(scope)
     assert.is_nil(saved.state.draft)
+    assert.is_nil(saved.compose_buf)
     assert.are.same(2, store.count(scope.key))
     assert.is_true(vim.wait(100, function()
       return vim.api.nvim_get_current_win() == dock.list_win
     end))
-    assert.are.same({ "" }, vim.api.nvim_buf_get_lines(opened.compose_buf, 0, -1, false))
+    assert.are.same(saved.preview_buf, vim.api.nvim_win_get_buf(dock_compose))
     assert.are.same(1, refreshes)
 
     local added = store.for_project(scope.key)[1]
@@ -155,12 +157,13 @@ describe("hunknotes browser Stage 4 runtime", function()
     vim.api.nvim_set_current_win(opened.list_win)
     vim.api.nvim_win_set_cursor(opened.list_win, { 2, 0 })
     invoke(opened.list_buf, "e")
+    local draft = browser.snapshot(scope).compose_buf
     assert.are.same(existing.text, browser.snapshot(scope).state.draft.body)
 
     save_compose(opened, { "" })
     assert.is_not_nil(browser.snapshot(scope).state.draft)
     assert.are.same(existing.text, store.for_project(scope.key)[1].text)
-    assert.is_true(vim.api.nvim_get_option_value("modified", { buf = opened.compose_buf }))
+    assert.is_true(vim.api.nvim_get_option_value("modified", { buf = draft }))
     assert.are.same("hunknotes.browser: empty note", messages[#messages])
 
     save_compose(opened, { "new first", "new second" })
@@ -186,11 +189,12 @@ describe("hunknotes browser Stage 4 runtime", function()
     })
     vim.api.nvim_set_current_win(opened.list_win)
     invoke(opened.list_buf, "e")
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "discard me" })
-    vim.api.nvim_exec_autocmds("TextChanged", { buffer = opened.compose_buf })
+    local draft = browser.snapshot(scope).compose_buf
+    vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "discard me" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = draft })
     assert.are.same("discard me", browser.snapshot(scope).state.draft.body)
 
-    invoke(opened.compose_buf, "<Esc>")
+    invoke(draft, "<Esc>")
     assert.are.same(0, update_calls)
     assert.is_nil(browser.snapshot(scope).state.draft)
     assert.are.same(existing.text, store.for_project(scope.key)[1].text)
@@ -214,7 +218,8 @@ describe("hunknotes browser Stage 4 runtime", function()
     assert.is_not_nil(browser.snapshot(scope).state.draft)
     assert.are.same(1, #browser.snapshot(scope).state.ordered_notes)
     assert.are.same(1, store.count(scope.key))
-    assert.are.same({ "not durable" }, vim.api.nvim_buf_get_lines(opened.compose_buf, 0, -1, false))
+    assert.are.same({ "not durable" },
+      vim.api.nvim_buf_get_lines(browser.snapshot(scope).compose_buf, 0, -1, false))
     assert.are.same("injected add failure", messages[#messages])
 
     browser.dispatch(scope, { kind = "cancel" })
@@ -369,8 +374,9 @@ describe("hunknotes browser Stage 4 runtime", function()
     local opened = open_with_notes({ existing })
     vim.api.nvim_set_current_win(opened.list_win)
     invoke(opened.list_buf, "i")
+    local first_draft = browser.snapshot(scope).compose_buf
     vim.api.nvim_set_current_win(opened.compose_win)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "saved first" })
+    vim.api.nvim_buf_set_lines(first_draft, 0, -1, false, { "saved first" })
     vim.cmd("write")
 
     local next_draft, next_err = browser.dispatch(scope, {
@@ -380,10 +386,11 @@ describe("hunknotes browser Stage 4 runtime", function()
     })
     assert.is_nil(next_err)
     assert.is_not_nil(next_draft.state.draft)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "next draft" })
+    local second_draft = browser.snapshot(scope).compose_buf
+    vim.api.nvim_buf_set_lines(second_draft, 0, -1, false, { "next draft" })
     vim.wait(30)
     assert.is_not_nil(browser.snapshot(scope).state.draft)
-    assert.are.same({ "next draft" }, vim.api.nvim_buf_get_lines(opened.compose_buf, 0, -1, false))
+    assert.are.same({ "next draft" }, vim.api.nvim_buf_get_lines(second_draft, 0, -1, false))
   end)
 
   it("persists resolve toggles without a resolved-specific ordering rule", function()

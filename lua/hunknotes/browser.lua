@@ -778,6 +778,7 @@ local function snapshot(runtime)
     docks = docks,
     list_buf = runtime.list_buf,
     compose_buf = runtime.compose_buf,
+    preview_buf = runtime.preview_buf,
     detail_buf = runtime.detail_buf,
     list_win = runtime.list_win,
     compose_win = runtime.compose_win,
@@ -845,6 +846,111 @@ local function all_panes(runtime)
   return panes
 end
 
+--- The buffer every idle compose window shows. A stale/invalid draft handle is
+--- never passed to nvim_open_win; the draft body remains in pure state for a
+--- later recovery path.
+local function display_buf(runtime)
+  if valid_buf(runtime.compose_buf) then
+    return runtime.compose_buf
+  end
+  return runtime.preview_buf
+end
+
+--- True when pure state still holds a live draft but no window displays its
+--- buffer. A non-current window close skips BufLeave, so pane creation must not
+--- treat the preview as the finished display in that case.
+local function draft_not_displayed(runtime)
+  if runtime.state == nil or runtime.state.draft == nil then
+    return false
+  end
+  if not valid_buf(runtime.compose_buf) then
+    return true
+  end
+  return #vim.fn.win_findbuf(runtime.compose_buf) == 0
+end
+
+--- Swap a window's buffer without firing BufEnter/BufLeave for third parties.
+--- Only buffer-local callbacks of the buffers themselves can react.
+local function swap_window(win, buf)
+  if not valid_win(win) or not valid_buf(buf) then
+    return false
+  end
+  if vim.api.nvim_win_get_buf(win) == buf then
+    return true
+  end
+  return pcall(vim.cmd, ("noautocmd call nvim_win_set_buf(%d, %d)"):format(win, buf))
+end
+
+local function compose_windows(runtime)
+  local windows = {}
+  for _, pane in ipairs(all_panes(runtime)) do
+    if valid_win(pane.compose_win) then
+      windows[#windows + 1] = pane.compose_win
+    end
+  end
+  return windows
+end
+
+--- True when win displays either idle preview content or the live draft.
+local function window_shows_compose(runtime, win)
+  if not valid_win(win) then
+    return false
+  end
+  local shown = vim.api.nvim_win_get_buf(win)
+  return shown == runtime.preview_buf
+    or (runtime.compose_buf ~= nil and shown == runtime.compose_buf)
+end
+
+--- Keep a live draft alive while its last window closes (review close). The
+--- draft's normal bufhidden=wipe is the leak net; a deliberate close hides it
+--- instead so a re-dock can show the same buffer again. Only windows that are
+--- actually being closed and are the last display of the draft need this.
+local function preserve_draft_for_windows(runtime, windows)
+  if not runtime.state or not runtime.state.draft then
+    return
+  end
+  local buf = runtime.compose_buf
+  if not valid_buf(buf) then
+    return
+  end
+  local closing_display = false
+  for _, win in ipairs(windows or {}) do
+    if valid_win(win) and vim.api.nvim_win_get_buf(win) == buf then
+      closing_display = true
+      break
+    end
+  end
+  if not closing_display then
+    return
+  end
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if not vim.tbl_contains(windows, win) then
+      return
+    end
+  end
+  pcall(vim.api.nvim_set_option_value, "bufhidden", "hide", { buf = buf })
+end
+
+--- Restore the leak net once a preserved draft is displayed again.
+local function mark_draft_visible(runtime)
+  if valid_buf(runtime.compose_buf) and runtime.state and runtime.state.draft then
+    pcall(vim.api.nvim_set_option_value, "bufhidden", "wipe", { buf = runtime.compose_buf })
+  end
+end
+
+--- Run fn with the leave-save handler suppressed. Explicit close paths use
+--- this so teardown never saves a draft.
+local function without_leave_save(runtime, fn)
+  local previous = runtime.suppress_leave_save
+  runtime.suppress_leave_save = true
+  local ok, result, err = pcall(fn)
+  runtime.suppress_leave_save = previous
+  if not ok then
+    return nil, tostring(result)
+  end
+  return result, err
+end
+
 -- The current window always wins. Falling back to the current tab's dock keeps
 -- compose and manual jump on the captured review even after focus enters a diff.
 local function active_pane(runtime)
@@ -878,11 +984,54 @@ local function list_windows(runtime)
 end
 
 local cancel_follow
+local open_home
+
+--- Re-open the home compose pane when a live draft has no display left and the
+--- home browser is still visible. `open_home` reuses a valid draft buffer or
+--- `ensure_buffers` rebuilds one from the pure draft body.
+---@param runtime table
+local function recover_home_draft(runtime)
+  if not runtime or runtimes[runtime.key] ~= runtime or runtime.disposed
+      or not runtime.state or runtime.state.lifecycle ~= "open"
+      or not runtime.state.home_visible or not runtime.state.draft
+      or not shows(runtime.list_win, runtime.list_buf) then
+    return
+  end
+  if valid_buf(runtime.compose_buf) and #vim.fn.win_findbuf(runtime.compose_buf) > 0 then
+    return
+  end
+  if valid_win(runtime.compose_win) and valid_buf(runtime.compose_buf)
+      and vim.api.nvim_win_get_buf(runtime.compose_win) == runtime.compose_buf then
+    return
+  end
+
+  local list_win = runtime.list_win
+  local home_tab = vim.api.nvim_win_get_tabpage(list_win)
+  local function open()
+    return open_home(runtime, false)
+  end
+  local called, ok, err
+  if vim.api.nvim_get_current_tabpage() == home_tab then
+    called, ok, err = pcall(open)
+  else
+    -- The review tab is still current during review close; open the home pane
+    -- in its own tab without switching focus.
+    called, ok, err = pcall(vim.api.nvim_win_call, list_win, open)
+  end
+  if not called then
+    report(runtime, tostring(ok))
+  elseif not ok then
+    report(runtime, tostring(err))
+  end
+end
 
 local function close_home(runtime)
-  close_window(runtime.detail_win)
-  close_window(runtime.compose_win)
-  close_window(runtime.list_win)
+  without_leave_save(runtime, function()
+    preserve_draft_for_windows(runtime, { runtime.compose_win })
+    close_window(runtime.detail_win)
+    close_window(runtime.compose_win)
+    close_window(runtime.list_win)
+  end)
   runtime.detail_win = nil
   runtime.compose_win = nil
   runtime.list_win = nil
@@ -900,9 +1049,17 @@ local function close_dock(runtime, review_tab)
   if cancel_follow then
     cancel_follow(runtime)
   end
-  close_window(dock.detail_win)
-  close_window(dock.compose_win)
-  close_window(dock.list_win)
+  without_leave_save(runtime, function()
+    preserve_draft_for_windows(runtime, { dock.compose_win })
+    close_window(dock.detail_win)
+    close_window(dock.compose_win)
+    close_window(dock.list_win)
+  end)
+  -- If that was the draft's last display and home is still visible, a later
+  -- recovery must not leave a valid draft with no window to show it.
+  vim.schedule(function()
+    recover_home_draft(runtime)
+  end)
 end
 
 local function cleanup_runtime(runtime)
@@ -910,12 +1067,14 @@ local function cleanup_runtime(runtime)
     return
   end
   runtime.disposed = true
+  runtime.suppress_leave_save = true
   runtime.load_seq = runtime.load_seq + 1
   if cancel_follow then
     cancel_follow(runtime)
   end
   keyhelp.close_for(runtime.list_buf)
   keyhelp.close_for(runtime.compose_buf)
+  keyhelp.close_for(runtime.preview_buf)
   keyhelp.close_for(runtime.detail_buf)
 
   if runtime.augroup then
@@ -929,16 +1088,28 @@ local function cleanup_runtime(runtime)
   if valid_buf(runtime.detail_buf) then
     pcall(vim.api.nvim_buf_delete, runtime.detail_buf, { force = true })
   end
+  -- A live draft is abandoned on disposal, never saved. Window closure may
+  -- already have wiped it through bufhidden=wipe; the guarded delete covers a
+  -- draft preserved hidden across a review close.
   if valid_buf(runtime.compose_buf) then
     pcall(vim.api.nvim_buf_delete, runtime.compose_buf, { force = true })
+  end
+  if valid_buf(runtime.preview_buf) then
+    pcall(vim.api.nvim_buf_delete, runtime.preview_buf, { force = true })
   end
   if valid_buf(runtime.list_buf) and not runtime.wiping_list then
     pcall(vim.api.nvim_buf_delete, runtime.list_buf, { force = true })
   end
   runtime.list_buf = nil
   runtime.compose_buf = nil
+  runtime.preview_buf = nil
   runtime.detail_buf = nil
+  runtime.preview_note_key = nil
+  runtime.preview_body = nil
+  runtime.leave_close = false
+  runtime.draft_leaving = false
   runtime.docks = {}
+  runtime.suppress_leave_save = false
 end
 
 local function list_width(runtime)
@@ -1007,8 +1178,11 @@ local function set_list_content(runtime, state, width)
 end
 
 local sync_detail
+local sync_preview
 local map_buffer
-local open_home
+local create_draft_buffer
+local open_draft
+local close_draft
 local create_dock
 local revalidate_dock
 local schedule_follow
@@ -1109,6 +1283,23 @@ local function has_effect(result, kind)
   return false
 end
 
+--- Auto-follow is best-effort: project-wide notes routinely point at files,
+--- panes, and lines that are absent from the current review. Those expected
+--- misses stay silent; an explicit <CR> jump still reports them.
+---@param err string|nil
+---@return boolean
+local function follow_error_is_expected(err)
+  err = tostring(err or "")
+  return err == "no active DiffBandit session"
+    or err == "session gone"
+    or err == "stale review generation"
+    or err == "pane window not found in the captured review"
+    or err:find("^file not in the review: ") ~= nil
+    or err:find("^pane not found for ") ~= nil
+    or err:find("^stale location: ") ~= nil
+    or err:find("^Invalid window id: ") ~= nil
+end
+
 local function apply_result(runtime, result)
   if has_effect(result, "disposed") then
     runtime.state = result.state
@@ -1161,6 +1352,15 @@ local function apply_result(runtime, result)
       return nil, detail_err
     end
   end
+  if runtime.state.draft == nil then
+    -- A notes change re-renders positionally even when the cached selection
+    -- key (id + timestamp) is unchanged; the text comparison still skips the
+    -- set_lines write when the rendered body is identical.
+    local _, preview_err = sync_preview(runtime, needs_render)
+    if preview_err then
+      return nil, preview_err
+    end
+  end
 
   for _, value in ipairs(result.effects) do
     if value.kind == "load" then
@@ -1171,26 +1371,33 @@ local function apply_result(runtime, result)
         return nil, tostring(focus_err)
       end
     elseif value.kind == "help" then
-      local buf = value.buffer == "compose" and runtime.compose_buf
-        or value.buffer == "detail" and runtime.detail_buf or runtime.list_buf
-      local title = value.buffer == "compose" and "Notes compose"
-        or value.buffer == "detail" and "Notes detail" or "Notes browser"
-      local _, help_err = keyhelp.open(buf, {
-        title = title,
-        help_key = runtime.config.keys and runtime.config.keys.help,
-      })
+      local buf, title
+      if value.buffer == "compose" then
+        buf = runtime.compose_buf or runtime.preview_buf
+        title = runtime.compose_buf and "Notes compose" or "Notes preview"
+      elseif value.buffer == "detail" then
+        buf, title = runtime.detail_buf, "Notes detail"
+      else
+        buf, title = runtime.list_buf, "Notes browser"
+      end
+      local _, help_err = without_leave_save(runtime, function()
+        return keyhelp.open(buf, {
+          title = title,
+          help_key = runtime.config.keys and runtime.config.keys.help,
+        })
+      end)
       if help_err then
         return nil, tostring(help_err)
       end
     elseif value.kind == "compose_focus" then
-      local pane = active_pane(runtime)
-      local ok, focus_err = compose.focus(runtime.compose_buf, pane.compose_win, runtime.state.draft)
+      local ok, focus_err = open_draft(runtime, active_pane(runtime))
       if not ok then
         return nil, focus_err
       end
     elseif value.kind == "compose_cancelled" or value.kind == "note_saved" then
       -- note_saved is a durable fact, not a request for another write.
-      compose.restore(runtime.compose_buf, active_pane(runtime).list_win)
+      -- A save triggered by leaving the draft keeps the author's destination.
+      close_draft(runtime, runtime.leave_close and "keep" or "list")
     elseif value.kind == "confirm_delete" then
       if runtime.deps.confirm(copy(value.note)) == 2 then
         local deleted, delete_err = dispatch_runtime(runtime, {
@@ -1230,7 +1437,7 @@ local function apply_result(runtime, result)
       if not completed then
         return nil, completion_err or jump_err
       end
-      if not ok then
+      if not ok and not (value.follow and follow_error_is_expected(jump_err)) then
         return nil, tostring(jump_err or "jump failed")
       end
     elseif value.kind == "scope_reset" or value.kind == "detail" then
@@ -1593,21 +1800,98 @@ sync_detail = function(runtime)
   return true
 end
 
+--- Render the complete text of the note highlighted in the list into the
+--- persistent read-only preview buffer. Cache-only: the selection comes from
+--- the ordered projection and no durable read or window allocation happens.
+---@param runtime table
+---@param force boolean|nil re-render even when the cached selection matches
+---@return boolean|nil
+---@return string|nil error
+sync_preview = function(runtime, force)
+  if not runtime or not runtime.state or runtime.state.lifecycle ~= "open" then
+    return true
+  end
+  -- The compose window shows the draft while composing; the preview is frozen.
+  if runtime.state.draft ~= nil then
+    return true
+  end
+  local buf = runtime.preview_buf
+  if not valid_buf(buf) then
+    return true
+  end
+
+  local pane = active_pane(runtime)
+  local selected
+  if shows(pane.list_win, runtime.list_buf) then
+    local note, select_err = M.selected_note(runtime.key, pane.list_win)
+    if select_err then
+      return nil, select_err
+    end
+    selected = note
+  end
+
+  local enabled = not runtime.config or runtime.config.preview ~= false
+  local shown = enabled and selected or nil
+  local key = shown and (tostring(shown.id) .. ":"
+    .. tostring(shown.modified_at or shown.created_at)) or ""
+
+  -- Repeated cursor movement on the same row is a key comparison only; the
+  -- complete text is built and compared when the selection key changes.
+  if not force and runtime.preview_note_key == key then
+    return true
+  end
+
+  local lines = shown and compose.lines(shown.text) or { "No note selected" }
+  local body = table.concat(lines, "\n")
+  if runtime.preview_body ~= body then
+    local was_modifiable = vim.api.nvim_get_option_value("modifiable", { buf = buf })
+    local ok, set_err = pcall(function()
+      vim.api.nvim_set_option_value("modifiable", true, { buf = buf })
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    end)
+    local restored, restore_err = pcall(vim.api.nvim_set_option_value,
+      "modifiable", was_modifiable, { buf = buf })
+    if not ok then
+      return nil, tostring(set_err)
+    end
+    if not restored then
+      return nil, tostring(restore_err)
+    end
+  end
+  runtime.preview_note_key = key
+  runtime.preview_body = body
+  return true
+end
+
 local function ensure_buffers(runtime)
   if not valid_buf(runtime.list_buf) then
     local suffix = "/" .. tostring(runtime.state.generation)
     runtime.list_buf = make_buffer("hunknotes://" .. runtime.key .. suffix .. "/list", false, "hunknotes-browser")
   end
-  if not valid_buf(runtime.compose_buf) then
+  if not valid_buf(runtime.preview_buf) then
     local suffix = "/" .. tostring(runtime.state.generation)
-    runtime.compose_buf = make_buffer("hunknotes://" .. runtime.key .. suffix .. "/compose", true, "hunknotes-compose")
-    -- acwrite makes :w dispatch BufWriteCmd instead of rejecting a nofile buffer.
-    vim.api.nvim_set_option_value("buftype", "acwrite", { buf = runtime.compose_buf })
+    runtime.preview_buf = make_buffer("hunknotes://" .. runtime.key .. suffix .. "/preview", false, "hunknotes-preview")
+    runtime.preview_note_key = nil
+    runtime.preview_body = nil
   end
+  -- A live draft's buffer is a leak-net-guarded display copy; the body lives in
+  -- pure state. If a window close or engine churn wiped it, rebuild it before a
+  -- pane is opened so the draft is never stranded behind an invalid handle.
+  if runtime.state and runtime.state.draft and not valid_buf(runtime.compose_buf) then
+    local buf, err = create_draft_buffer(runtime, runtime.state.draft, "hide")
+    if not buf then
+      return nil, err
+    end
+    runtime.compose_buf = buf
+  end
+  return true
 end
 
 open_home = function(runtime, enter)
-  ensure_buffers(runtime)
+  local buffers_ok, buffers_err = ensure_buffers(runtime)
+  if not buffers_ok then
+    return nil, buffers_err
+  end
   if not shows(runtime.list_win, runtime.list_buf) then
     local height = math.max(3, math.min(runtime.height, math.floor(vim.o.lines * 0.4)))
     runtime.list_win = vim.api.nvim_open_win(runtime.list_buf, enter == true, {
@@ -1620,14 +1904,20 @@ open_home = function(runtime, enter)
     vim.api.nvim_set_current_win(runtime.list_win)
   end
 
-  if not shows(runtime.compose_win, runtime.compose_buf) then
+  local target = display_buf(runtime)
+  if valid_win(runtime.compose_win) then
+    swap_window(runtime.compose_win, target)
+  else
     local width = math.max(20, math.min(runtime.compose_width, math.floor(vim.o.columns * 0.5)))
-    runtime.compose_win = vim.api.nvim_open_win(runtime.compose_buf, false, {
+    runtime.compose_win = vim.api.nvim_open_win(target, false, {
       split = "right",
       win = runtime.list_win,
       width = width,
     })
     set_window_options(runtime.compose_win, true)
+  end
+  if runtime.compose_buf then
+    mark_draft_visible(runtime)
   end
   runtime.state.home_visible = true
   return true
@@ -1653,14 +1943,23 @@ end
 create_dock = function(runtime, value)
   local review_tab = value.review_tab
   local existing = runtime.docks[review_tab]
-  if existing and shows(existing.list_win, runtime.list_buf)
-      and shows(existing.compose_win, runtime.compose_buf) then
+  local draft_hidden = draft_not_displayed(runtime)
+  local target = display_buf(runtime)
+  if not draft_hidden and existing and shows(existing.list_win, runtime.list_buf)
+      and shows(existing.compose_win, target) then
+    if runtime.compose_buf then
+      mark_draft_visible(runtime)
+    end
     return existing
   end
   if not vim.api.nvim_tabpage_is_valid(review_tab) then
     return nil, "review tab is no longer valid: " .. tostring(review_tab)
   end
-  ensure_buffers(runtime)
+  local buffers_ok, buffers_err = ensure_buffers(runtime)
+  if not buffers_ok then
+    return nil, buffers_err
+  end
+  target = display_buf(runtime)
 
   local height = math.max(3, math.min(runtime.height, math.floor(vim.o.lines * 0.4)))
   local opened, list_win_or_err = pcall(function()
@@ -1683,7 +1982,7 @@ create_dock = function(runtime, value)
   local list_win = list_win_or_err
 
   local width = math.max(20, math.min(runtime.compose_width, math.floor(vim.o.columns * 0.5)))
-  local compose_opened, compose_win_or_err = pcall(vim.api.nvim_open_win, runtime.compose_buf, false, {
+  local compose_opened, compose_win_or_err = pcall(vim.api.nvim_open_win, target, false, {
     split = "right",
     win = list_win,
     width = width,
@@ -1706,14 +2005,22 @@ create_dock = function(runtime, value)
   runtime.docks[review_tab] = dock
   set_window_options(list_win, false)
   set_window_options(dock.compose_win, true)
+  if runtime.compose_buf then
+    mark_draft_visible(runtime)
+  end
   return dock
 end
 
 revalidate_dock = function(runtime, value)
   local review_tab = value.review_tab
   local existing = runtime.docks[review_tab]
-  if existing and shows(existing.list_win, runtime.list_buf)
-      and shows(existing.compose_win, runtime.compose_buf) then
+  local draft_hidden = draft_not_displayed(runtime)
+  local target = display_buf(runtime)
+  if not draft_hidden and existing and shows(existing.list_win, runtime.list_buf)
+      and shows(existing.compose_win, target) then
+    if runtime.compose_buf then
+      mark_draft_visible(runtime)
+    end
     existing.context = dock_context(runtime, review_tab, value.context, existing)
     existing.session_generation = value.session_generation or existing.session_generation
     return existing
@@ -1753,6 +2060,264 @@ local function save_draft(runtime, body)
   })
 end
 
+--- Close the live draft and re-point every compose window at the preview.
+--- focus is "list" for explicit :w/<Esc> closes and "keep" when the author is
+--- already navigating away (BufLeave). Idempotent and validity guarded.
+---@param runtime table
+---@param focus "list"|"keep"
+---@return boolean
+---@return string|nil error
+close_draft = function(runtime, focus)
+  local buf = runtime.compose_buf
+  if not buf then
+    return true
+  end
+  runtime.compose_buf = nil
+  -- A save or abandon is final: clear 'modified' so switching the window away
+  -- cannot fail with E37 (No write since last change).
+  if valid_buf(buf) then
+    pcall(vim.api.nvim_set_option_value, "modified", false, { buf = buf })
+  end
+  -- Swap before delete: deleting a buffer displayed in a window closes that
+  -- window. noautocmd keeps third-party BufLeave/BufEnter handlers out.
+  for _, win in ipairs(compose_windows(runtime)) do
+    if valid_win(win) and vim.api.nvim_win_get_buf(win) == buf then
+      swap_window(win, runtime.preview_buf)
+    end
+  end
+  keyhelp.close_for(buf)
+  if valid_buf(buf) then
+    -- A hidden preserved draft (review close) has bufhidden=hide and needs an
+    -- explicit delete; the delete may run during a redraw or leave callback.
+    local function delete()
+      if valid_buf(buf) then
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end
+    end
+    local scheduled = pcall(runtime.deps.defer, delete, 0)
+    if not scheduled then
+      delete()
+    end
+  end
+  if focus == "list" then
+    pcall(vim.cmd, "stopinsert")
+    local pane = active_pane(runtime)
+    if valid_win(pane.list_win) then
+      pcall(vim.api.nvim_set_current_win, pane.list_win)
+    end
+  end
+  -- Re-render from the list cursor's current row, never the pre-draft note.
+  local _, preview_err = sync_preview(runtime, true)
+  if preview_err then
+    return nil, preview_err
+  end
+  return true
+end
+
+--- Save-on-leave: a dirty draft is saved through the same durable path as :w
+--- and then closed without redirecting focus. Empty and unchanged drafts close
+--- silently with no write. A failed save keeps the draft open and reports.
+--- Relax the draft's leak net before returning: BufLeave may be firing because
+--- its last window is closing, and bufhidden=wipe would destroy the only copy
+--- before the error can be acted on. mark_draft_visible restores the net when
+--- a compose window shows the draft again.
+local function preserve_failed_draft(buf)
+  if valid_buf(buf) then
+    pcall(vim.api.nvim_set_option_value, "bufhidden", "hide", { buf = buf })
+  end
+end
+
+local function handle_draft_leave(runtime, buf)
+  if runtime.suppress_leave_save or runtime.compose_buf ~= buf then
+    return
+  end
+  if not runtime.state or not runtime.state.draft then
+    return
+  end
+  if runtime.draft_leaving then
+    return
+  end
+  runtime.draft_leaving = true
+
+  local body, body_err = compose.body(buf)
+  if not body then
+    runtime.draft_leaving = false
+    preserve_failed_draft(buf)
+    report(runtime, body_err)
+    return
+  end
+  if runtime.state.draft.body ~= body then
+    local _, change_err = dispatch_runtime(runtime, {
+      kind = "draft_changed",
+      body = body,
+      generation = runtime.state.generation,
+    })
+    if change_err then
+      runtime.draft_leaving = false
+      preserve_failed_draft(buf)
+      report(runtime, change_err)
+      return
+    end
+  end
+
+  local draft = runtime.state.draft
+  local dirty = body ~= "" and (draft.editing_note == nil or body ~= draft.editing_note.text)
+  local ok, action_err
+  runtime.leave_close = true
+  runtime.suppress_leave_save = true
+  if dirty then
+    ok, action_err = save_draft(runtime, body)
+  else
+    ok, action_err = dispatch_runtime(runtime, {
+      kind = "cancel",
+      generation = runtime.state.generation,
+    })
+  end
+  runtime.suppress_leave_save = false
+  runtime.leave_close = false
+  runtime.draft_leaving = false
+
+  if not ok then
+    preserve_failed_draft(buf)
+    report(runtime, action_err or "could not save note")
+    return
+  end
+  if runtime.state and runtime.state.draft == nil and runtime.compose_buf == buf then
+    close_draft(runtime, "keep")
+  end
+end
+
+--- Create and attach a fresh acwrite draft buffer filled from the pure draft
+--- body. The buffer is not displayed and runtime.compose_buf is not changed.
+--- bufhidden is "wipe" for an ordinary visible draft and "hide" while a
+--- recovered draft waits for a compose pane.
+---@param runtime table
+---@param draft table
+---@param bufhidden "wipe"|"hide"
+---@return number|nil buffer
+---@return string|nil error
+create_draft_buffer = function(runtime, draft, bufhidden)
+  local keys = runtime.config.keys or {}
+  runtime.draft_seq = (runtime.draft_seq or 0) + 1
+  local suffix = "/" .. tostring(runtime.state.generation)
+    .. "/draft-" .. tostring(runtime.draft_seq)
+  local buf
+  local filled, fill_err = pcall(function()
+    buf = make_buffer("hunknotes://" .. runtime.key .. suffix, true, "hunknotes-compose")
+    -- acwrite makes :w dispatch BufWriteCmd instead of rejecting the buffer.
+    vim.api.nvim_set_option_value("buftype", "acwrite", { buf = buf })
+    -- bufhidden=wipe is the leak safety net. A deliberate review close
+    -- temporarily relaxes it so the live draft survives hidden for re-docking;
+    -- recovery rebuilds the display copy when it had already been wiped.
+    vim.api.nvim_set_option_value("bufhidden", bufhidden, { buf = buf })
+    -- Fill before show: the first displayed frame is already complete.
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, compose.lines(draft.body))
+    vim.api.nvim_set_option_value("modified", false, { buf = buf })
+  end)
+  if not filled then
+    if valid_buf(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+    return nil, tostring(fill_err)
+  end
+
+  compose.attach({
+    buf = buf,
+    group = runtime.augroup,
+    list_win = function()
+      return active_pane(runtime).list_win
+    end,
+    on_save = function(body)
+      local from_leave = runtime.leave_close == true
+      local result, save_err = without_leave_save(runtime, function()
+        return save_draft(runtime, body)
+      end)
+      if result and not from_leave then
+        -- BufWriteCmd restores its invocation window after this callback;
+        -- re-assert the list focus once :w has completely returned.
+        vim.schedule(function()
+          if runtime.state and runtime.state.lifecycle == "open"
+              and runtime.state.draft == nil then
+            local pane = active_pane(runtime)
+            if valid_win(pane.list_win) then
+              pcall(vim.api.nvim_set_current_win, pane.list_win)
+            end
+          end
+        end)
+      end
+      return result, save_err
+    end,
+    on_body = function(body)
+      if runtime.state and runtime.state.draft then
+        local _, change_err = dispatch_runtime(runtime, {
+          kind = "draft_changed",
+          body = body,
+          generation = runtime.state.generation,
+        })
+        report(runtime, change_err)
+      end
+    end,
+    on_leave = function(leaving)
+      handle_draft_leave(runtime, leaving)
+    end,
+    on_cancel = function()
+      without_leave_save(runtime, function()
+        local _, cancel_err = dispatch_runtime(runtime, {
+          kind = "cancel",
+          generation = runtime.state.generation,
+        })
+        report(runtime, cancel_err)
+      end)
+    end,
+    report = function(message)
+      report(runtime, message)
+    end,
+  })
+  map_buffer(runtime, buf, keys.close, function()
+    M.close(runtime.key)
+  end, "General", "Close the notes browser")
+  map_buffer(runtime, buf, keys.help, function()
+    local _, err = M.dispatch(runtime.key, { kind = "help", buffer = "compose" })
+    report(runtime, err)
+  end, "General", "Show this key help")
+  return buf
+end
+
+--- Create a fresh acwrite draft buffer, fill it before showing it, attach its
+--- buffer-local behavior, then swap every compose window to it under
+--- noautocmd. The previous draft (if any) is closed by its own exit path.
+---@param runtime table
+---@param pane table active browser pane
+---@return number|nil buffer
+---@return string|nil error
+open_draft = function(runtime, pane)
+  local draft = runtime.state.draft
+  if not draft then
+    return nil, "no compose draft"
+  end
+  if not pane or not valid_win(pane.compose_win) then
+    return nil, "compose window is not open"
+  end
+
+  local buf, create_err = create_draft_buffer(runtime, draft, "wipe")
+  if not buf then
+    return nil, create_err
+  end
+  runtime.compose_buf = buf
+
+  for _, win in ipairs(compose_windows(runtime)) do
+    swap_window(win, buf)
+  end
+  if not shows(pane.compose_win, buf) then
+    return nil, "compose window is not open"
+  end
+  local focused, focus_err = compose.focus_win(pane.compose_win)
+  if not focused then
+    return nil, focus_err
+  end
+  return buf
+end
+
 local function selected_event(runtime, kind)
   local note, err = M.selected_note(runtime.key, active_pane(runtime).list_win)
   if err then
@@ -1770,14 +2335,14 @@ end
 
 local function install_mappings(runtime)
   local keys = runtime.config.keys or {}
-  for _, buf in ipairs({ runtime.list_buf, runtime.compose_buf }) do
+  for _, buf in ipairs({ runtime.list_buf, runtime.preview_buf }) do
     map_buffer(runtime, buf, keys.close, function()
       M.close(runtime.key)
     end, "General", "Close the notes browser")
     map_buffer(runtime, buf, keys.help, function()
       local _, err = M.dispatch(runtime.key, {
         kind = "help",
-        buffer = buf == runtime.compose_buf and "compose" or "list",
+        buffer = buf == runtime.preview_buf and "compose" or "list",
       })
       report(runtime, err)
     end, "General", "Show this key help")
@@ -1969,36 +2534,6 @@ local function install_autocmds(runtime)
   local generation = runtime.state.generation
   local buf = runtime.list_buf
   runtime.augroup = vim.api.nvim_create_augroup("HunkNotesBrowser" .. buf, { clear = true })
-  compose.attach({
-    buf = runtime.compose_buf,
-    list_win = function()
-      return active_pane(runtime).list_win
-    end,
-    group = runtime.augroup,
-    on_save = function(body)
-      return save_draft(runtime, body)
-    end,
-    on_body = function(body)
-      if runtime.state.draft then
-        local _, err = dispatch_runtime(runtime, {
-          kind = "draft_changed",
-          body = body,
-          generation = runtime.state.generation,
-        })
-        report(runtime, err)
-      end
-    end,
-    on_cancel = function()
-      local _, err = dispatch_runtime(runtime, { kind = "cancel" })
-      report(runtime, err)
-    end,
-    should_restore = function()
-      return runtime.state.draft == nil
-    end,
-    report = function(err)
-      report(runtime, err)
-    end,
-  })
   vim.api.nvim_create_autocmd("CursorMoved", {
     group = runtime.augroup,
     buffer = buf,
@@ -2007,7 +2542,37 @@ local function install_autocmds(runtime)
         local _, err = sync_detail(runtime)
         report(runtime, err)
       end
+      local _, preview_err = sync_preview(runtime)
+      report(runtime, preview_err)
       schedule_follow(runtime)
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = runtime.augroup,
+    callback = function()
+      if runtime.state.lifecycle ~= "open" then
+        return
+      end
+      -- Switching between two list windows changes the active selection without
+      -- firing CursorMoved; the shared preview must follow the newly focused
+      -- list. Compose panes and diff windows keep the current preview.
+      local win = vim.api.nvim_get_current_win()
+      local entered_list = false
+      for _, pane in ipairs(all_panes(runtime)) do
+        if pane.list_win == win and shows(win, runtime.list_buf) then
+          entered_list = true
+          break
+        end
+      end
+      if not entered_list then
+        return
+      end
+      if runtime.state.detail_visible then
+        local _, detail_err = sync_detail(runtime)
+        report(runtime, detail_err)
+      end
+      local _, preview_err = sync_preview(runtime)
+      report(runtime, preview_err)
     end,
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
@@ -2053,7 +2618,9 @@ local function install_autocmds(runtime)
           vim.schedule(function()
             if runtimes[runtime.key] ~= runtime or runtime.state.lifecycle ~= "open"
                 or runtime.docks[review_tab] ~= dock
-                or (shows(dock.list_win, runtime.list_buf) and shows(dock.compose_win, runtime.compose_buf)) then
+                or (not draft_not_displayed(runtime)
+                    and shows(dock.list_win, runtime.list_buf)
+                    and window_shows_compose(runtime, dock.compose_win)) then
               return
             end
             if session_generation and not session.is_current(review_tab, session_generation) then
@@ -2072,6 +2639,11 @@ local function install_autocmds(runtime)
           end)
           return
         end
+      end
+      if closed == runtime.compose_win then
+        vim.schedule(function()
+          recover_home_draft(runtime)
+        end)
       end
     end,
   })
@@ -2132,6 +2704,10 @@ function M.open(scope, notes, opts)
       compose_width = opts.compose_width or 40,
       load_seq = 0,
       follow_seq = 0,
+      draft_seq = 0,
+      suppress_leave_save = false,
+      leave_close = false,
+      draft_leaving = false,
       docks = {},
       disposed = false,
       ns = vim.api.nvim_create_namespace("HunkNotesBrowser" .. key),
@@ -2146,7 +2722,10 @@ function M.open(scope, notes, opts)
   runtime.state = result.state
   runtime.disposed = false
   local ok, create_err = pcall(function()
-    create_home(runtime)
+    local created, home_err = create_home(runtime)
+    if not created then
+      error(home_err or "browser home could not be created")
+    end
     local rendered, render_err = render_list(runtime, result.state)
     if not rendered then
       error(render_err)

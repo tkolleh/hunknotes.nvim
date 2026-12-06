@@ -10,3 +10,7 @@
 
 # Generated specs activate per docs/generated-test-stages.md
 /tests-future/
+
+# *.allium is ignored globally (~/.config/git/ignore) but specs/*.allium are
+# checked-in, canonical behavioural specs for this repo — un-ignore them here.
+!/specs/*.allium

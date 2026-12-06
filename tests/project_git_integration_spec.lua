@@ -217,7 +217,8 @@ describe("hunknotes project identity over real git", function()
       target = model.target_line("a.lua", "left", 4),
     }))
     vim.api.nvim_set_current_win(opened.compose_win)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "home add" })
+    local draft = browser.snapshot(current).compose_buf
+    vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "home add" })
     vim.cmd("write")
     vim.wait(20)
 
@@ -239,7 +240,8 @@ describe("hunknotes project identity over real git", function()
       target = model.target_line("a.lua", "left", 5),
     }))
     vim.api.nvim_set_current_win(opened.compose_win)
-    vim.api.nvim_buf_set_lines(opened.compose_buf, 0, -1, false, { "home add 2" })
+    local second_draft = browser.snapshot(current).compose_buf
+    vim.api.nvim_buf_set_lines(second_draft, 0, -1, false, { "home add 2" })
     vim.cmd("write")
     vim.wait(20)
 

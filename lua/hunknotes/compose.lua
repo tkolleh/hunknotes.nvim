@@ -43,6 +43,20 @@ local function set_body(buf, body)
   return true
 end
 
+--- Enter insert mode in an existing compose split without changing its body.
+---@param win number
+---@return boolean|nil
+---@return string|nil error
+function M.focus_win(win)
+  if not valid_win(win) then
+    return nil, "compose window is not open"
+  end
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { 1, 0 })
+  vim.cmd("startinsert")
+  return true
+end
+
 --- Show a draft and enter insert mode in its existing compose split.
 ---@param buf number
 ---@param win number
@@ -54,13 +68,7 @@ function M.focus(buf, win, draft)
   if not ok then
     return nil, err
   end
-  if not valid_win(win) then
-    return nil, "compose window is not open"
-  end
-  vim.api.nvim_set_current_win(win)
-  vim.api.nvim_win_set_cursor(win, { 1, 0 })
-  vim.cmd("startinsert")
-  return true
+  return M.focus_win(win)
 end
 
 --- Clear the compose buffer and restore normal-mode focus to the list.
@@ -77,8 +85,10 @@ function M.restore(buf, list_win)
 end
 
 --- Install compose-local actions. :w saves through BufWriteCmd; normal-mode
---- <Esc> cancels. on_save(body) returns a truthy snapshot or nil, err.
----@param opts table ({ buf, group, on_save, on_cancel, report, list_win: number|fun():number })
+--- <Esc> cancels. on_save(body) returns a truthy snapshot or nil, err. A
+--- BufLeave handler is installed only when on_leave is supplied; it is the
+--- browser's save-on-leave seam and never runs for explicit close paths.
+---@param opts table ({ buf, group, on_save, on_cancel, on_body, on_leave, report, list_win: number|fun():number, should_restore: fun():boolean })
 function M.attach(opts)
   local buf = opts.buf
   local function report_later(err)
@@ -98,7 +108,11 @@ function M.attach(opts)
       end
       local saved, save_err = opts.on_save(body)
       if saved then
-        vim.api.nvim_set_option_value("modified", false, { buf = buf })
+        -- close_draft may have already deleted the draft buffer; a write
+        -- callback must tolerate that and never resurrect it.
+        if valid_buf(buf) then
+          vim.api.nvim_set_option_value("modified", false, { buf = buf })
+        end
         -- BufWriteCmd restores its invocation context after this callback;
         -- restore the list once :w has completely returned.
         vim.schedule(function()
@@ -122,6 +136,16 @@ function M.attach(opts)
       end
     end,
   })
+  if opts.on_leave then
+    vim.api.nvim_create_autocmd("BufLeave", {
+      group = opts.group,
+      buffer = buf,
+      desc = "HunkNotes: save or close the draft when leaving it",
+      callback = function()
+        opts.on_leave(buf)
+      end,
+    })
+  end
   vim.keymap.set("n", "<Esc>", function()
     opts.on_cancel()
   end, keyhelp.opts(buf, "Compose", "Cancel the draft and restore the note list", {
