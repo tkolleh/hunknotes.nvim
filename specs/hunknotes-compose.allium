@@ -5,7 +5,10 @@
 -- the project-shared notes browser's right-most pane alternates between a
 -- read-only preview buffer (full text of the highlighted note, refreshed on
 -- list cursor movement) and an ephemeral editable draft buffer (created by
--- `i`/`e`, then closed on every exit path).
+-- `i`/`e` in the list pane or by `<localleader>ha`/`<localleader>hf` and
+-- `:HunkNotes add`/`file` from a diff pane, then closed on every exit path).
+-- All note creation happens inside the notes browser's compose pane; there is
+-- no popup prompt or non-browser quick-add path.
 --
 -- Draft exit semantics (grilled and confirmed):
 --   - :w saves and closes; focus returns to the list.
@@ -21,19 +24,20 @@
 --     handler, so abandoning never saves during window teardown.
 --
 -- Source: the hunknotes browser implementation (lua/hunknotes/browser.lua,
--- compose.lua, notes.lua) and the two-buffer compose research (Neovim window
--- buffer swapping semantics, echasnovski plugin patterns, community
--- recommendations).
+-- compose.lua, commands.lua, notes.lua, marks.lua) and the two-buffer compose
+-- research (Neovim window buffer swapping semantics, echasnovski plugin
+-- patterns, community recommendations).
 --
 -- The specification covers durable note identity and targets, browser
--- ordering and selection, compose draft lifecycle across two buffers,
--- preview-follows-cursor rendering, save/edit/cancel flows, review docks and
--- follow, disposal, persistence across review closure, project-wide confirmed
--- clear, and the command boundary. It deliberately excludes SQL, DuckDB
--- process management, extmark layout, exact split geometry, and other
--- implementation mechanics. Mutation rules describe successful durable
--- mutations; the surfaces require failures to leave visible state unchanged
--- and to be reported.
+-- ordering and selection, diff-pane compose entry points, compose draft
+-- lifecycle across two buffers, compose-pane header presentation,
+-- preview-follows-cursor rendering, save/edit/cancel flows, end-of-line diff
+-- note marks, review docks and follow, disposal, persistence across review
+-- closure, project-wide confirmed clear, and the command boundary. It
+-- deliberately excludes SQL, DuckDB process management, exact split geometry,
+-- and other implementation mechanics. Mutation rules describe successful
+-- durable mutations; the surfaces require failures to leave visible state
+-- unchanged and to be reported.
 --
 -- Neovim facts this specification encodes:
 --   - One window may show exactly one buffer; nvim_win_set_buf swaps buffers
@@ -307,11 +311,60 @@ contract DiffNoteNavigation {
         -- stored anchor is never silently changed to make a jump succeed.
 }
 
+contract ComposePaneHeader {
+    compose_header: (draft: ComposeDraft?, shown_note: Note?) -> String
+
+    @invariant DraftHeaderShowsModeAndTarget
+        -- While a draft is live, every compose window header identifies
+        -- whether the draft is a new note ("New note: <target>") or an edit
+        -- ("Edit note: <target>") together with the draft's target (file path,
+        -- side, and line or range).
+
+    @invariant IdleHeaderShowsPreviewAndTarget
+        -- While idle (no live draft), every compose window header displays
+        -- "Preview: <target>" for the highlighted note, or plain "Preview"
+        -- when no note is highlighted. Keeping the header present in both
+        -- states prevents vertical layout jumps across preview<->draft buffer
+        -- swaps.
+
+    @invariant HeaderEscapesStatuslineSyntax
+        -- Target paths containing statusline escape characters (such as "%")
+        -- are rendered literally in the compose pane header.
+}
+
+contract DiffNoteMarkRendering {
+    render_marks: (notes: Set<Note>, mark_icon: String) -> Boolean
+
+    @invariant LineAndRangeNotesMarkTargetLine
+        -- Every line note (whether unresolved or resolved) renders
+        -- config.mark_icon (default "📝") as an end-of-line virtual-text
+        -- indicator on its side and line whenever that pane displays the
+        -- note's path. Range notes render the mark on their first line
+        -- (line_start).
+
+    @invariant FileNotesAndOutOfBoundsLinesAreSkipped
+        -- File notes have no line and render no line mark. Line or range
+        -- targets past the buffer's current line count are skipped without
+        -- error.
+
+    @invariant MarksRefreshOnLifecycleAndMutations
+        -- Marks refresh after session open, file change, queue rebuild,
+        -- explicit jump or follow, and every durable note mutation (add, edit,
+        -- delete, resolve, clear), and clear completely when a review tab
+        -- detaches.
+
+    @invariant DiffPaneGutterAndOptionsUntouched
+        -- Left and right panes render independently. Mark rendering never
+        -- alters diff buffer contents, editability, alignment padding, or
+        -- DiffBandit window and gutter options (including signcolumn).
+}
+
 config {
     dock_enabled: Boolean = true
     follow_enabled: Boolean = true
     follow_debounce: Duration = 150.milliseconds
     preview_enabled: Boolean = true
+    mark_icon: String = "📝"
 }
 
 -- Bare :HunkNotes creates the project's browser, reopens its closed browser,
@@ -421,14 +474,140 @@ rule RefreshingComposePreview {
         ComposePreviewRendered(browser, note)
 }
 
--- The remaining quick-add commands use the same note and anchor invariants as
--- compose. file supplies a file anchor; add supplies a line or range anchor.
--- origin captures the current review origin when the quick add runs inside a
--- review; outside a review it is absent and the note's origin fields stay
--- empty.
-rule QuickAddingNote {
-    when: AuthorQuickAddsNote(author, project, note_id, target, text, origin?)
-    requires: text != ""
+-- Diff-pane add/file commands (<localleader>ha, <localleader>hf, :HunkNotes
+-- add, :HunkNotes file) route all note creation into the notes browser's
+-- compose pane rather than opening a popup prompt. Docking must be enabled so
+-- the browser attaches to the active review tab. When a draft is already live,
+-- the existing draft is preserved and focused (OneLiveDraftPerBrowser).
+rule StartingComposeFromDiffOpensAndDocksBrowser {
+    when: AuthorStartsComposeFromDiff(author, project, review_tab, target)
+    let existing = NotesBrowser{project: project}
+    requires: not exists existing
+    requires: config.dock_enabled
+    requires: not exists ReviewDock{review_tab: review_tab}
+    let preview_buffer = next_buffer()
+    let draft_buffer = next_buffer()
+
+    ensures:
+        NotesBrowser.created(
+            project: project,
+            lifecycle: open,
+            generation: 1,
+            ordered_notes: order_notes(project.notes),
+            home_visible: false,
+            detail_visible: false,
+            list_has_focus: false,
+            follow_suppressed: false,
+            pending_follow: null,
+            follow_due_at: null
+        )
+        let browser = NotesBrowser{project: project}
+        ComposePreview.created(browser: browser, buffer: preview_buffer, shown_note: null)
+        ReviewDock.created(browser: browser, review_tab: review_tab)
+        let anchor = NoteTarget.created(
+            kind: target.kind,
+            path: target.path,
+            side: target.side,
+            line_start: target.line_start,
+            line_end: target.line_end
+        )
+        ComposeDraft.created(
+            browser: browser,
+            anchor: anchor,
+            editing_note: null,
+            body: "",
+            buffer: draft_buffer
+        )
+        ComposeWindow.created(browser: browser, review_tab: review_tab, shows: draft_buffer)
+        NotesLoadRequested(project)
+        ComposeFocused(browser)
+}
+
+rule StartingComposeFromDiffReopensAndDocksBrowser {
+    when: AuthorStartsComposeFromDiff(author, project, review_tab, target)
+    let browser = NotesBrowser{project: project}
+    requires: exists browser
+    requires: browser.lifecycle = closed
+    requires: config.dock_enabled
+    requires: not exists ReviewDock{review_tab: review_tab}
+    let preview_buffer = next_buffer()
+    let draft_buffer = next_buffer()
+
+    ensures:
+        browser.lifecycle = open
+        browser.generation = browser.generation + 1
+        browser.ordered_notes = order_notes(project.notes)
+        browser.home_visible = false
+        browser.detail_visible = false
+        browser.list_has_focus = false
+        browser.follow_suppressed = false
+        browser.pending_follow = null
+        browser.follow_due_at = null
+        ComposePreview.created(browser: browser, buffer: preview_buffer, shown_note: null)
+        ReviewDock.created(browser: browser, review_tab: review_tab)
+        let anchor = NoteTarget.created(
+            kind: target.kind,
+            path: target.path,
+            side: target.side,
+            line_start: target.line_start,
+            line_end: target.line_end
+        )
+        ComposeDraft.created(
+            browser: browser,
+            anchor: anchor,
+            editing_note: null,
+            body: "",
+            buffer: draft_buffer
+        )
+        ComposeWindow.created(browser: browser, review_tab: review_tab, shows: draft_buffer)
+        NotesLoadRequested(project)
+        ComposeFocused(browser)
+}
+
+rule StartingComposeFromDiffDocksOpenBrowser {
+    when: AuthorStartsComposeFromDiff(author, project, review_tab, target)
+    let browser = NotesBrowser{project: project}
+    requires: exists browser
+    requires: browser.lifecycle = open
+    requires: config.dock_enabled
+    requires: not exists ReviewDock{review_tab: review_tab}
+    requires: not exists ComposeDraft{browser: browser}
+    let draft_buffer = next_buffer()
+
+    ensures:
+        ReviewDock.created(browser: browser, review_tab: review_tab)
+        let anchor = NoteTarget.created(
+            kind: target.kind,
+            path: target.path,
+            side: target.side,
+            line_start: target.line_start,
+            line_end: target.line_end
+        )
+        ComposeDraft.created(
+            browser: browser,
+            anchor: anchor,
+            editing_note: null,
+            body: "",
+            buffer: draft_buffer
+        )
+        for w in browser.windows:
+            w.shows = draft_buffer
+        ComposeWindow.created(browser: browser, review_tab: review_tab, shows: draft_buffer)
+        browser.list_has_focus = false
+        browser.pending_follow = null
+        browser.follow_due_at = null
+        ComposeFocused(browser)
+}
+
+rule StartingComposeFromDiffInDockedBrowser {
+    when: AuthorStartsComposeFromDiff(author, project, review_tab, target)
+    let browser = NotesBrowser{project: project}
+    requires: exists browser
+    requires: browser.lifecycle = open
+    requires: config.dock_enabled
+    requires: exists ReviewDock{browser: browser, review_tab: review_tab}
+    requires: not exists ComposeDraft{browser: browser}
+    let draft_buffer = next_buffer()
 
     ensures:
         let anchor = NoteTarget.created(
@@ -438,21 +617,19 @@ rule QuickAddingNote {
             line_start: target.line_start,
             line_end: target.line_end
         )
-        let note = Note.created(
-            id: note_id,
-            project: project,
-            target: anchor,
-            author: author,
-            text: text,
-            created_at: now,
-            modified_at: null,
-            resolved: false,
-            origin_branch: origin?.branch_name,
-            origin_commit_oid: origin?.commit_oid,
-            origin_commit_sha: origin?.commit_sha
+        ComposeDraft.created(
+            browser: browser,
+            anchor: anchor,
+            editing_note: null,
+            body: "",
+            buffer: draft_buffer
         )
-        NoteSaved(note)
-        NotesChanged(project)
+        for w in browser.windows:
+            w.shows = draft_buffer
+        browser.list_has_focus = false
+        browser.pending_follow = null
+        browser.follow_due_at = null
+        ComposeFocused(browser)
 }
 
 -- i on an existing row always reuses that row's anchor, rather than resolving
@@ -960,14 +1137,38 @@ surface HunkNotesCommands {
 
     provides:
         AuthorOpensNotesBrowser(author, project)
-        AuthorQuickAddsNote(author, project, note_id, target, text, origin?)
+        AuthorStartsComposeFromDiff(author, project, review_tab, target)
         AuthorConfirmsProjectClear(author, project)
         AuthorChecksHunkNotesHealth(author, project)
 
+    contracts:
+        fulfils DiffNoteMarkRendering
+
     @guarantee BareCommandOpensBrowser
-        -- Bare :HunkNotes opens the project's notes browser. add and file
-        -- remain pane-anchored quick-add commands; export copies the
+        -- Bare :HunkNotes opens the project's notes browser. :HunkNotes open,
+        -- commit, range, and merge-base open reviews; export copies the
         -- project's notes as Markdown.
+
+    @guarantee DiffAddAndFileRouteToCompose
+        -- :HunkNotes add (line or visual range), :HunkNotes file, and their
+        -- diff-pane mappings (<localleader>ha / <localleader>hf) never open a
+        -- popup prompt and there is no non-browser quick-add write path. They
+        -- resolve the target from the active diff pane before changing focus,
+        -- ensure the project's notes browser is open and docked in the review
+        -- tab, and open an ephemeral draft buffer in the compose pane. When
+        -- invoked without an attached review or outside a diff pane (such as a
+        -- panel or gutter buffer), the command reports an error without
+        -- opening or mutating the browser.
+
+    @guarantee DiffComposeRequiresDocking
+        -- When config.dock_enabled is false, diff-pane add/file commands fail
+        -- with an error rather than opening an undocked home browser.
+
+    @guarantee DiffComposeRespectsLiveDraft
+        -- If the project's browser already has a live draft when a diff-pane
+        -- add/file command runs, no second draft is created: the command
+        -- reports an error and focuses the existing live draft so unsaved text
+        -- is never silently overwritten.
 
     @guarantee HealthCheckIsReadOnly
         -- Diagnostics reports whether the storage executable and a trivial
@@ -1027,6 +1228,7 @@ surface NotesBrowserView {
     contracts:
         fulfils NoteListPresentation
         fulfils ComposePreviewRendering
+        fulfils ComposePaneHeader
         fulfils DraftBufferLifecycle
 
     @guarantee PositionalRowSelection
@@ -1056,6 +1258,20 @@ surface NotesBrowserView {
         -- read-only preview buffer and the live draft buffer. Buffer swaps
         -- reuse the window; they never create, close, or resize a split, so
         -- the pane's geometry and window-local options are stable.
+
+    @guarantee ComposePaneHeaderReflectsState
+        -- The compose pane displays a winbar header in both idle and drafting
+        -- states so height stays constant across buffer swaps: "Preview" (plus
+        -- the highlighted note's target when selected) while idle, and the
+        -- compose mode ("New note" or "Edit note") plus the draft's target
+        -- while a draft is live.
+
+    @guarantee DiffTriggeredDraftExitsUniformly
+        -- A draft opened from a diff pane (<localleader>ha, <localleader>hf,
+        -- :HunkNotes add, :HunkNotes file) obeys the exact same exit rules as
+        -- a draft opened from the list pane: :w saves and returns focus to the
+        -- list pane, <Esc> abandons and returns focus to the list pane, and
+        -- BufLeave saves a dirty draft without hijacking focus.
 
     @guarantee SwapBeforeDelete
         -- Every draft-buffer deletion follows a window swap to the preview
