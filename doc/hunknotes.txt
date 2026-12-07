@@ -13,6 +13,7 @@ CONTENTS                                                        *hunknotes-conte
   8. Requirements                         |hunknotes-requirements|
   9. Installation                         |hunknotes-install|
   10. Data & safety                       |hunknotes-data|
+  11. Highlights                          |hunknotes-highlights|
 
 ==============================================================================
 1. Introduction                                               *hunknotes-intro*
@@ -252,7 +253,7 @@ Both keys are configurable through setup():
 =============================================================================
 8. Requirements                                          *hunknotes-requirements*
 
-- Neovim 0.11+
+- Neovim 0.12+
 - Git
 - `duckdb` on PATH
 - DiffBandit: https://github.com/tkolleh/diffbandit.nvim
@@ -302,5 +303,61 @@ and `.db.wal` files of the same project without importing rows.
 
 hunknotes uses distinct commands, help tags, and data paths from review.nvim,
 so the two plugins can coexist.
+
+==============================================================================
+11. Highlights                                          *hunknotes-highlights*
+
+Every `HunkNotes*` group is first installed with `default = true`, so a
+colorscheme definition — or your own
+`vim.api.nvim_set_hl(0, "HunkNotesBrowserNormal", { ... })` — wins.
+hunknotes never overwrites a definition it does not recognize as its own. On
+`ColorScheme`, groups that still match hunknotes' previous definition are
+re-derived for the new theme; a definition that differs is treated as a
+user/colorscheme override and kept. There is no `setup()` theme table.
+
+A `nvim_set_hl` you install yourself is removed by a colorscheme's `hi clear`;
+re-apply it from your own `ColorScheme` autocmd if it must survive a theme
+switch. Definitions made by the colorscheme itself are seen after it loads and
+are preserved.
+
+Visual intent: the browser is a tinted panel with a soft separator between the
+list and the preview, semantic columns for header, hint, target, sha, muted,
+accent, and empty text, and a contrast-guarded cursorline for the selected
+row. The compose winbar accents a live draft, resolved notes render as
+strikethrough plus dim, and the key-help float has its own surface, border,
+title, section, key, and footer groups. Transparent themes keep surfaces
+see-through: the cursorline and separator link to `CursorLine` and
+`WinSeparator` instead of painting opaque blocks.
+
+Browser panes use plain text chrome: no number, sign, or fold columns; spell
+checking and 'listchars' are off; the detail pane wraps long lines and has no
+cursorline. The list, preview, active draft, and detail panes share one
+surface; only the compose WinBar changes color while a draft is live.
+
+Groups:
+
+    HunkNotesMark                end-of-line note mark
+    HunkNotesResolved            resolved note (strikethrough, dim)
+
+    HunkNotesBrowserNormal       browser pane surface
+    HunkNotesBrowserCursorLine   selected row (contrast-guarded)
+    HunkNotesBrowserSeparator    soft split between list and preview
+    HunkNotesBrowserHeader       pane header row
+    HunkNotesBrowserHint         right-aligned header hint
+    HunkNotesBrowserTarget       note target column
+    HunkNotesBrowserSha          origin short sha column
+    HunkNotesBrowserMuted        secondary text
+    HunkNotesBrowserAccent       emphasized labels and values
+    HunkNotesBrowserEmpty        empty-state placeholder
+    HunkNotesBrowserWinBar       compose winbar, focused window
+    HunkNotesBrowserWinBarNC     compose winbar, unfocused window
+    HunkNotesBrowserWinBarDraft  compose winbar while a draft is live
+
+    HunkNotesHelpNormal          key-help float surface
+    HunkNotesHelpBorder          key-help float border
+    HunkNotesHelpTitle           key-help float title
+    HunkNotesHelpSection         key-help section heading
+    HunkNotesHelpKey             key-help key column
+    HunkNotesHelpFooter          key-help closing hint
 
 vim:tw=78:ts=8:noet:ft=help:norl:

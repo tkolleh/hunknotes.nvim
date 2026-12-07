@@ -182,7 +182,7 @@ require("hunknotes").setup({
 
 ## Requirements
 
-- Neovim 0.11+
+- Neovim 0.12+
 - Git
 - [`duckdb`](https://duckdb.org) CLI on `PATH`
 - [DiffBandit](https://github.com/tkolleh/diffbandit.nvim)
