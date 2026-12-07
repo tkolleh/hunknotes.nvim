@@ -3,7 +3,7 @@
 
 local M = {}
 
--- tabpage -> { { bufnr, mode, lhs, displaced } }
+-- tabpage -> { { bufnr, mode, lhs, expanded_lhs, displaced } }
 local state = {}
 
 --- Look up a buffer-local mapping for `lhs` in `mode` via maparg, with the
@@ -41,7 +41,16 @@ function M.setup(tabpage, snapshot, specs)
           desc = spec.desc,
           nowait = true,
         })
-        recs[#recs + 1] = { bufnr = bufnr, mode = spec.mode, lhs = spec.lhs, displaced = displaced }
+        -- Record the literal lhs after expansion: <localleader> must not be
+        -- re-expanded at deletion time if maplocalleader changed meanwhile.
+        local installed = buf_map(bufnr, spec.mode, spec.lhs)
+        recs[#recs + 1] = {
+          bufnr = bufnr,
+          mode = spec.mode,
+          lhs = spec.lhs,
+          expanded_lhs = installed and installed.lhs or spec.lhs,
+          displaced = displaced,
+        }
       end
     end
   end
@@ -57,7 +66,7 @@ function M.clear(tabpage)
   end
   for _, rec in ipairs(recs) do
     if vim.api.nvim_buf_is_valid(rec.bufnr) then
-      pcall(vim.keymap.del, rec.mode, rec.lhs, { buffer = rec.bufnr })
+      pcall(vim.keymap.del, rec.mode, rec.expanded_lhs or rec.lhs, { buffer = rec.bufnr })
       local d = rec.displaced
       if d then
         if d.callback ~= nil then
