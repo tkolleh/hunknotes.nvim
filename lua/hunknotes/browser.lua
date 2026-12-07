@@ -394,7 +394,9 @@ function M.transition(state, event)
     next_state.list_has_focus = false
     next_state.pending_follow = nil
     next_state.follow_due_at = nil
-    return success(next_state, { effect("compose_focus", next_state) })
+    return success(next_state, {
+      effect("compose_focus", next_state, { review_tab = event.review_tab }),
+    })
   elseif event.kind == "draft_changed" then
     if not next_state.draft or next_state.draft.browser ~= scope_key(next_state.scope) then
       return failure("compose draft does not belong to this browser")
@@ -983,6 +985,20 @@ local function list_windows(runtime)
   return windows
 end
 
+--- The idle preview's highlighted note, or nil when no note is highlighted or
+--- a draft is live. Cache-only: reads the active pane's cursor projection.
+local function shown_preview_note(runtime)
+  if not runtime or not runtime.state or runtime.state.draft ~= nil then
+    return nil
+  end
+  local pane = active_pane(runtime)
+  if not shows(pane.list_win, runtime.list_buf) then
+    return nil
+  end
+  local note = M.selected_note(runtime.key, pane.list_win)
+  return note
+end
+
 local cancel_follow
 local open_home
 
@@ -1179,12 +1195,14 @@ end
 
 local sync_detail
 local sync_preview
+local sync_compose_winbar
 local map_buffer
 local create_draft_buffer
 local open_draft
 local close_draft
 local create_dock
 local revalidate_dock
+local rollback_compose_draft
 local schedule_follow
 local execute_follow
 
@@ -1317,10 +1335,24 @@ local function apply_result(runtime, result)
         return nil, dock_err
       end
       if value.handoff then
-        close_home(runtime)
-        local focused, focus_err = pcall(vim.api.nvim_set_current_win, docked.list_win)
+        -- Focus the new dock before closing home. Closing the current home
+        -- window hands focus to whichever review window is adjacent; in a real
+        -- DiffBandit layout that is often a gutter/header helper whose
+        -- WinEnter handler defers focus back to a source pane. That deferred
+        -- move would land after the compose focus below, fire the draft's
+        -- BufLeave, and save or cancel the draft the author just opened.
+        -- The handoff is an intentional move, so a live home draft must not be
+        -- treated as the author leaving it: suppress its leave-save seam.
+        local focused, focus_err = without_leave_save(runtime, function()
+          local ok, err = pcall(vim.api.nvim_set_current_win, docked.list_win)
+          if not ok then
+            return nil, tostring(err)
+          end
+          close_home(runtime)
+          return true
+        end)
         if not focused then
-          return nil, tostring(focus_err)
+          return nil, focus_err
         end
       end
     elseif value.kind == "revalidate_dock" then
@@ -1390,9 +1422,23 @@ local function apply_result(runtime, result)
         return nil, tostring(help_err)
       end
     elseif value.kind == "compose_focus" then
-      local ok, focus_err = open_draft(runtime, active_pane(runtime))
-      if not ok then
-        return nil, focus_err
+      local pane = active_pane(runtime)
+      local dock = value.review_tab and runtime.docks and runtime.docks[value.review_tab]
+      if dock and valid_win(dock.compose_win) then
+        pane = dock
+      end
+      local previous_compose_buf = runtime.compose_buf
+      local called, opened, open_err = pcall(open_draft, runtime, pane)
+      if not called then
+        open_err = tostring(opened)
+        opened = nil
+      end
+      if not opened then
+        local _, rollback_err = rollback_compose_draft(runtime, previous_compose_buf)
+        if rollback_err then
+          report(runtime, rollback_err)
+        end
+        return nil, open_err
       end
     elseif value.kind == "compose_cancelled" or value.kind == "note_saved" then
       -- note_saved is a durable fact, not a request for another write.
@@ -1631,24 +1677,6 @@ function M.dispatch(scope, event)
   return dispatch_runtime(runtime, event)
 end
 
---- Re-project an open browser from the cached store after an external durable
---- mutation such as a quick-add. Cache-only: it never loads or writes storage.
---- A missing, closed, or disposed browser is a silent no-op.
----@param scope table|string project key or scope value
----@return table|nil snapshot
----@return string|nil error
-function M.notes_changed(scope)
-  local key = scope_key(scope)
-  local runtime = key and runtimes[key] or nil
-  if not runtime or runtime.state.lifecycle ~= "open" then
-    return nil
-  end
-  return dispatch_runtime(runtime, {
-    kind = "notes_changed",
-    notes = runtime.deps.for_project(key),
-  })
-end
-
 --- Return the note at the current list cursor as a deep value copy. Row 1 and
 --- the empty-list placeholder return nil; selection never reads storage.
 ---@param scope table|string
@@ -1714,6 +1742,53 @@ local function detail_target(target)
     return ("%s line %d %s"):format(target.side, target.line, target.path)
   end
   return ("%s range %d-%d %s"):format(target.side, target.first, target.last, target.path)
+end
+
+local function escape_winbar(text)
+  return (tostring(text or ""):gsub("%%", "%%%%"))
+end
+
+--- Pure compose-pane header for a live draft or the idle preview selection.
+---@param draft table|nil
+---@param shown_note table|nil
+---@return string
+function M.compose_header(draft, shown_note)
+  if draft ~= nil then
+    local mode = draft.editing_note and "Edit note: " or "New note: "
+    return mode .. detail_target(draft.anchor)
+  end
+  if shown_note ~= nil then
+    return "Preview: " .. detail_target(shown_note.target)
+  end
+  return "Preview"
+end
+
+--- Apply the compose header to every compose window. The cached header text
+--- keeps repeated cursor movement on the same row O(1); a newly created or
+--- re-shown compose window forces an application even when the text matches.
+---@param runtime table
+---@param shown_note table|nil
+---@param force boolean|nil
+---@return boolean|nil
+---@return string|nil error
+sync_compose_winbar = function(runtime, shown_note, force)
+  if not runtime or not runtime.state then
+    return true
+  end
+  local text = escape_winbar(M.compose_header(runtime.state.draft, shown_note))
+  if not force and runtime.winbar_text == text then
+    return true
+  end
+  for _, win in ipairs(compose_windows(runtime)) do
+    if valid_win(win) then
+      local ok, err = pcall(vim.api.nvim_set_option_value, "winbar", text, { win = win })
+      if not ok then
+        return nil, tostring(err)
+      end
+    end
+  end
+  runtime.winbar_text = text
+  return true
 end
 
 local function set_detail_win(runtime, pane, win)
@@ -1832,8 +1907,12 @@ sync_preview = function(runtime, force)
 
   local enabled = not runtime.config or runtime.config.preview ~= false
   local shown = enabled and selected or nil
-  local key = shown and (tostring(shown.id) .. ":"
-    .. tostring(shown.modified_at or shown.created_at)) or ""
+  -- The header always names the highlighted note's target, even when preview
+  -- body rendering is disabled; keying on the effective enabled state makes a
+  -- false -> true toggle re-render the body without a cursor move.
+  local selected_key = selected and (tostring(selected.id) .. ":"
+    .. tostring(selected.modified_at or selected.created_at)) or ""
+  local key = (enabled and "preview:" or "disabled:") .. selected_key
 
   -- Repeated cursor movement on the same row is a key comparison only; the
   -- complete text is built and compared when the selection key changes.
@@ -1860,6 +1939,10 @@ sync_preview = function(runtime, force)
   end
   runtime.preview_note_key = key
   runtime.preview_body = body
+  local _, winbar_err = sync_compose_winbar(runtime, selected, force)
+  if winbar_err then
+    return nil, winbar_err
+  end
   return true
 end
 
@@ -1918,6 +2001,10 @@ open_home = function(runtime, enter)
   end
   if runtime.compose_buf then
     mark_draft_visible(runtime)
+  end
+  local _, winbar_err = sync_compose_winbar(runtime, shown_preview_note(runtime), true)
+  if winbar_err then
+    return nil, winbar_err
   end
   runtime.state.home_visible = true
   return true
@@ -2008,6 +2095,13 @@ create_dock = function(runtime, value)
   if runtime.compose_buf then
     mark_draft_visible(runtime)
   end
+  local _, winbar_err = sync_compose_winbar(runtime, shown_preview_note(runtime), true)
+  if winbar_err then
+    close_window(dock.compose_win)
+    close_window(list_win)
+    runtime.docks[review_tab] = nil
+    return nil, winbar_err
+  end
   return dock
 end
 
@@ -2029,10 +2123,228 @@ revalidate_dock = function(runtime, value)
   local context = dock_context(runtime, review_tab, value.context, existing)
   local generation = value.session_generation or (existing and existing.session_generation)
   close_dock(runtime, review_tab)
-  return create_dock(runtime, {
+  local rebuilt, rebuild_err = create_dock(runtime, {
     review_tab = review_tab,
     context = context,
     session_generation = generation,
+  })
+  if not rebuilt and existing then
+    -- close_dock already removed the runtime map and windows; reconcile the
+    -- pure projection so the next compose can recreate the dock. Do not run
+    -- the review_closed effect: the windows/map are already gone.
+    local reconciled = M.transition(runtime.state, {
+      kind = "review_closed",
+      review_tab = review_tab,
+    })
+    if reconciled then
+      runtime.state = reconciled.state
+    end
+  end
+  return rebuilt, rebuild_err
+end
+
+--- Focus the already-live draft without replacing its body. Prefer the dock
+--- that requested compose, then the home compose window, then any window
+--- already displaying the draft buffer; a window left on the preview is
+--- swapped back to the draft.
+local function focus_live_draft(runtime, review_tab)
+  if not runtime or not runtime.state or not runtime.state.draft then
+    return nil, "no compose draft"
+  end
+  if not valid_buf(runtime.compose_buf) then
+    local _, build_err = ensure_buffers(runtime)
+    if build_err then
+      return nil, build_err
+    end
+  end
+  local buf = runtime.compose_buf
+  if not valid_buf(buf) then
+    return nil, "compose draft buffer is not open"
+  end
+  -- Never move focus, reset the cursor, or re-enter Insert mode when the
+  -- author is already in the live draft.
+  local current = vim.api.nvim_get_current_win()
+  if valid_win(current) and vim.api.nvim_win_get_buf(current) == buf then
+    return true
+  end
+
+  local win
+  local dock = review_tab and runtime.docks and runtime.docks[review_tab]
+  if dock and valid_win(dock.compose_win) then
+    win = dock.compose_win
+  elseif valid_win(runtime.compose_win) then
+    win = runtime.compose_win
+  else
+    for _, candidate in ipairs(vim.fn.win_findbuf(buf)) do
+      if valid_win(candidate) then
+        win = candidate
+        break
+      end
+    end
+  end
+  if not win then
+    return nil, "compose window is not open"
+  end
+
+  -- A focus move can trigger a cross-window/cross-tab BufLeave. Suppress the
+  -- draft's save-on-leave seam so preserving the draft never saves or closes it.
+  local function focus()
+    if not valid_win(win) then
+      return nil, "compose window is not open"
+    end
+    if vim.api.nvim_win_get_buf(win) ~= buf then
+      local swapped = swap_window(win, buf)
+      if not swapped then
+        return nil, "could not show the live compose draft"
+      end
+      mark_draft_visible(runtime)
+      local _, winbar_err = sync_compose_winbar(runtime, nil, true)
+      if winbar_err then
+        return nil, winbar_err
+      end
+    end
+    -- Re-check after the swap and before focus: the draft may have been
+    -- cancelled or the window repointed by a callback.
+    if not runtime.state or not runtime.state.draft or runtime.compose_buf ~= buf
+        or not valid_buf(buf) or not valid_win(win)
+        or vim.api.nvim_win_get_buf(win) ~= buf then
+      return nil, "compose draft is no longer displayable"
+    end
+    vim.api.nvim_set_current_win(win)
+    if not valid_win(win) or vim.api.nvim_win_get_buf(win) ~= buf then
+      return nil, "compose window no longer shows the live draft"
+    end
+    vim.cmd("startinsert")
+    return true
+  end
+
+  local focused, focus_err = without_leave_save(runtime, focus)
+  if not focused then
+    return nil, focus_err
+  end
+  return true
+end
+
+--- Open (or reopen) the project browser docked in `review_tab` and start a
+--- new compose draft at `target`. An already-live draft is preserved and
+--- focused instead of overwritten. Docking must be enabled: an undocked home
+--- browser is never created by a diff-pane compose request.
+---@param scope table canonical scope value
+---@param review_tab number review tabpage
+---@param target table line/range/file target
+---@param opts table|nil ({ config, context, session_generation, ... open deps })
+---@return table|nil snapshot
+---@return string|nil error
+function M.compose_from_diff(scope, review_tab, target, opts)
+  opts = opts or {}
+  local scope_err = validate_scope(scope)
+  if scope_err then
+    return nil, scope_err
+  end
+  if type(review_tab) ~= "number"
+      or not vim.api.nvim_tabpage_is_valid(review_tab) then
+    return nil, "invalid review tab"
+  end
+  local canonical = model.normalize_target(target)
+  if not canonical then
+    return nil, "invalid compose target"
+  end
+
+  local browser_config = make_config(opts)
+  if browser_config.dock == false then
+    return nil, "browser docking is disabled"
+  end
+
+  local key = scope_key(scope)
+  local runtime = runtimes[key]
+  local context = opts.context
+  local session_generation = opts.session_generation
+  local dock_opts = {
+    config = opts.config,
+    context = context,
+    session_generation = session_generation,
+  }
+
+  if runtime and runtime.state and runtime.state.draft ~= nil then
+    local dock = runtime.docks and runtime.docks[review_tab]
+    local has_window = valid_win(runtime.compose_win)
+      or (dock and valid_win(dock.compose_win))
+      or (valid_buf(runtime.compose_buf) and #vim.fn.win_findbuf(runtime.compose_buf) > 0)
+    if not has_window then
+      -- A review close preserves the draft hidden. Give it a pane in the
+      -- requesting review (or home) so it can be focused, without creating a
+      -- second draft.
+      local _, host_err
+      if runtime.state.home_visible then
+        _, host_err = M.dock(scope, review_tab, dock_opts)
+      else
+        _, host_err = M.review_opened(scope, review_tab, dock_opts)
+      end
+      if host_err then
+        report(runtime, host_err)
+      end
+    end
+    local focused, focus_err = focus_live_draft(runtime, review_tab)
+    if focused then
+      runtime.state.list_has_focus = false
+    elseif focus_err then
+      report(runtime, focus_err)
+    end
+    return nil, "browser already has a compose draft"
+  end
+
+  if not runtime or not runtime.state or runtime.state.lifecycle ~= "open" then
+    -- Refuse a review tab already owned by another project before opening the
+    -- home browser: a failed handoff must not leave an orphan home split.
+    for owner_key, owner_runtime in pairs(runtimes) do
+      if owner_key ~= key and owner_runtime.state
+          and dock_index(owner_runtime.state, review_tab) then
+        return nil, "review tab already has a dock for project: " .. tostring(owner_key)
+      end
+    end
+    local opened, open_err = M.open(scope, nil, opts)
+    if not opened then
+      return nil, open_err
+    end
+    runtime = runtimes[key]
+    local docked, dock_err = M.review_opened(scope, review_tab, dock_opts)
+    if not docked then
+      -- Roll back the home browser this call created. No note data is touched.
+      pcall(M.close, scope)
+      return nil, dock_err
+    end
+  else
+    local dock = runtime.docks[review_tab]
+    if dock then
+      -- Revalidate through the same seam used by engine window changes: a
+      -- dock whose list/compose window was closed out of band is rebuilt in
+      -- place (same review tab, no second dock) before a draft is dispatched.
+      local revalidated, revalidate_err = revalidate_dock(runtime, {
+        review_tab = review_tab,
+        context = context,
+        session_generation = session_generation,
+      })
+      if not revalidated then
+        return nil, revalidate_err
+      end
+    else
+      local docked, dock_err
+      if runtime.state.home_visible then
+        docked, dock_err = M.dock(scope, review_tab, dock_opts)
+      else
+        docked, dock_err = M.review_opened(scope, review_tab, dock_opts)
+      end
+      if not docked then
+        return nil, dock_err
+      end
+    end
+  end
+
+  return dispatch_runtime(runtime, {
+    kind = "compose_at_cursor",
+    target = canonical,
+    review_tab = review_tab,
+    generation = runtime.state.generation,
   })
 end
 
@@ -2112,6 +2424,50 @@ close_draft = function(runtime, focus)
     return nil, preview_err
   end
   return true
+end
+
+--- Roll back a draft whose compose pane could not be focused. Cancel the pure
+--- draft and remove the draft buffer so visible state never keeps a draft with
+--- no compose buffer or display window. Best-effort: a stale buffer is deleted
+--- even when restoring the winbar fails.
+---@param runtime table
+---@param previous_buf number|nil buffer present before open_draft
+---@return string|nil error from restoring the preview
+rollback_compose_draft = function(runtime, previous_buf)
+  local buf = runtime.compose_buf
+  local canceled = runtime.state and M.transition(runtime.state, {
+    kind = "cancel",
+    generation = runtime.state.generation,
+  })
+  if canceled then
+    runtime.state = canceled.state
+  elseif runtime.state and runtime.state.draft then
+    runtime.state.draft = nil
+    runtime.state.list_has_focus = true
+  end
+
+  if buf ~= nil and buf ~= previous_buf then
+    runtime.compose_buf = buf
+    pcall(close_draft, runtime, "keep")
+    if runtime.compose_buf == buf then
+      runtime.compose_buf = nil
+    end
+    if valid_buf(buf) then
+      for _, win in ipairs(compose_windows(runtime)) do
+        if valid_win(win) and vim.api.nvim_win_get_buf(win) == buf then
+          swap_window(win, runtime.preview_buf)
+        end
+      end
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  else
+    runtime.compose_buf = previous_buf
+  end
+
+  pcall(vim.cmd, "stopinsert")
+  pcall(sync_compose_winbar, runtime, shown_preview_note(runtime), true)
+  local _, preview_err = sync_preview(runtime, true)
+  return preview_err
 end
 
 --- Save-on-leave: a dirty draft is saved through the same durable path as :w
@@ -2307,6 +2663,10 @@ open_draft = function(runtime, pane)
 
   for _, win in ipairs(compose_windows(runtime)) do
     swap_window(win, buf)
+  end
+  local _, winbar_err = sync_compose_winbar(runtime, nil, true)
+  if winbar_err then
+    return nil, winbar_err
   end
   if not shows(pane.compose_win, buf) then
     return nil, "compose window is not open"

@@ -1,7 +1,7 @@
 --- hunknotes.commands — user command handlers.
 ---
---- Commands and keymaps call the same actions (hunknotes.notes); this module
---- only owns the prompt-and-report UX around them.
+--- Commands and keymaps call the same actions (hunknotes.notes and the
+--- compose pane); this module only owns command routing and error reporting.
 
 local browser = require("hunknotes.browser")
 local diff = require("hunknotes.diff")
@@ -96,27 +96,59 @@ function M.diagnostics()
   vim.notify("hunknotes: " .. report.version .. "; health query OK", vim.log.levels.INFO)
 end
 
-local function prompt_add(opts)
-  vim.ui.input({ prompt = "Note: " }, function(text)
-    if text == nil or text == "" then
-      return -- cancelled or empty: no note
-    end
-    local note, err = notes.add(current_tab(), text, opts)
-    if not note then
-      vim.notify("hunknotes: " .. (err or "could not add note"), vim.log.levels.ERROR)
-    end
-  end)
+--- Resolve the active diff pane's target and open it in the project browser's
+--- compose pane. The target is resolved before the browser can change focus;
+--- a non-diff buffer or unattached tab is reported without opening a browser.
+---@param opts table ({ range?: { first, last }, file?: boolean })
+local function compose_from_diff(opts)
+  opts = opts or {}
+  local tab = current_tab()
+  local att = session.get(tab)
+  if not att or not att.scope then
+    vim.notify("hunknotes: no hunknotes attachment", vim.log.levels.ERROR)
+    return
+  end
+  local active = diff.get_session(tab)
+  if not active then
+    vim.notify("hunknotes: no active DiffBandit session", vim.log.levels.ERROR)
+    return
+  end
+  if active.kind ~= "diff" then
+    vim.notify("hunknotes: active DiffBandit session is not a diff review", vim.log.levels.ERROR)
+    return
+  end
+  if active.id ~= att.engine_session_id then
+    vim.notify("hunknotes: captured DiffBandit session is no longer active", vim.log.levels.ERROR)
+    return
+  end
+  local resolved, err = notes.resolve(tab, opts.range, opts.file)
+  if not resolved then
+    vim.notify("hunknotes: " .. (err or "could not resolve diff target"), vim.log.levels.ERROR)
+    return
+  end
+  local source_buf = vim.api.nvim_get_current_buf()
+  local snapshot, compose_err = browser.compose_from_diff(att.scope, tab, resolved, {
+    context = {
+      tabpage = tab,
+      engine_session_id = att.engine_session_id,
+      bufnr = source_buf,
+    },
+    session_generation = att.generation,
+  })
+  if not snapshot then
+    vim.notify("hunknotes: " .. tostring(compose_err), vim.log.levels.ERROR)
+  end
 end
 
 --- Add a line note, or a range note when `range` is given.
 ---@param range table|nil ({ first, last })
 function M.add(range)
-  prompt_add({ range = range })
+  compose_from_diff({ range = range })
 end
 
 --- Add a file note.
 function M.file()
-  prompt_add({ file = true })
+  compose_from_diff({ file = true })
 end
 
 --- Clear (reset) the current project's notes after confirmation. Default No.

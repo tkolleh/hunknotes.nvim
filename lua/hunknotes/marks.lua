@@ -55,8 +55,10 @@ function M.refresh(tabpage, snapshot, notes)
       if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
         local line = (t.kind == "line") and t.line or t.first
         if line and line >= 1 and line <= vim.api.nvim_buf_line_count(bufnr) then
+          local cfg = config.get()
+          local icon = cfg.mark or "📝"
           local id = vim.api.nvim_buf_set_extmark(bufnr, namespace(), line - 1, 0, {
-            virt_text = { { "◈", config.get().highlight } },
+            virt_text = { { icon, cfg.highlight } },
             virt_text_pos = "eol",
           })
           list[#list + 1] = { bufnr = bufnr, id = id }

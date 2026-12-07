@@ -21,6 +21,7 @@ M.defaults = {
     file = "<localleader>hf", -- add a file note
   },
   highlight = "HunkNotesMark",
+  mark = "📝",
   browser = {
     -- Dock reviews and follow only the actual focused dock list by default.
     dock = true,

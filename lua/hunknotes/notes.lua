@@ -1,8 +1,8 @@
 --- hunknotes.notes — note actions.
 ---
 --- Resolves targets from explicit pane snapshots, builds notes with stable ids,
---- and persists scoped mutations. Browser and quick-add callers share one note
---- construction path; cached notes are refreshed only after durable success.
+--- and persists scoped mutations. Cached notes are refreshed only after durable
+--- success.
 
 local diff = require("hunknotes.diff")
 local target = require("hunknotes.target")
@@ -263,54 +263,6 @@ end
 --- Set one note's resolved flag and modification time in a captured scope.
 function M.resolve_note(scope_key, note_id, resolved, modified_at)
   return store.resolve(scope_key, note_id, resolved, modified_at or os.time())
-end
-
---- Add a note for `tabpage`, persist it in the current project, and re-render.
---- The note's origin is captured from the attachment's review scope; notes
---- added outside a review (or without a scope) stay nil-origin.
---- An open browser projection is re-projected from the store cache after the
---- durable success; a projection failure is reported but never fails the add.
----@param tabpage number
----@param text string note body
----@param opts? table ({ range, file, author })
----@return table|nil note
----@return string|nil error
-function M.add(tabpage, text, opts)
-  opts = opts or {}
-  local att = session.get(tabpage)
-  if not att then
-    return nil, "no hunknotes attachment"
-  end
-  if text == nil or text == "" then
-    return nil, "empty note"
-  end
-  local t, err = M.resolve(tabpage, opts.range, opts.file)
-  if not t then
-    return nil, err
-  end
-  local origin = att.scope and {
-    branch_name = att.scope.branch_name,
-    commit_oid = att.scope.commit_oid,
-    commit_sha = att.scope.commit_sha,
-  } or nil
-  local add_opts = vim.tbl_extend("force", { origin = origin }, opts)
-  local stored, serr = M.add_target(att.storage_scope, text, t, add_opts)
-  if not stored then
-    return nil, serr
-  end
-  marks.refresh(tabpage, diff.get_session(tabpage), store.for_project(att.storage_scope))
-  -- Quick-add persists outside the browser runtime; re-project any open browser
-  -- from the store cache (cache-only, never a second write). browser.lua
-  -- requires notes.lua at load, so require it lazily to avoid a cycle.
-  local browser = require("hunknotes.browser")
-  local called, projected, projection_err =
-    pcall(browser.notes_changed, att.scope or att.storage_scope)
-  if not called then
-    vim.notify("hunknotes: " .. tostring(projected), vim.log.levels.ERROR)
-  elseif not projected and projection_err ~= nil then
-    vim.notify("hunknotes: " .. tostring(projection_err), vim.log.levels.ERROR)
-  end
-  return stored
 end
 
 --- List the current project's notes.
