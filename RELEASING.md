@@ -1,33 +1,35 @@
 # Releasing
 
-hunknotes.nvim is versioned from `main`. Releases are cut by hand; no
-release automation is configured yet (that decision is deliberate — see below).
+Releases are cut by hand from `main`; automation is deliberately absent (see
+below).
 
-## The v0.1.0 gate
+## Before tagging
 
-Before tagging `v0.1.0`, all of the following must hold on a reviewed commit:
+On the commit to release:
 
-1. `just test` (unit suite) is green.
-2. `just live`, `just revisions`, and `just restart` are green against the real
-   DiffBandit engine at the pinned SHA recorded in `.github/workflows/ci.yml`.
-3. A clean installation outside the maintainer's directory can run the
-   documented workflow and locate its data (see `:help hunknotes-install`).
+1. `just test` is green.
+2. Every live gate passes against the DiffBandit checkout at the SHA pinned in
+   `.github/workflows/ci.yml`: `just live`, `just live-browser`,
+   `just live-compose`, `just revisions`, `just restart`.
+3. A fresh clone with a clean `stdpath('data')` can install the plugin, run
+   the documented workflow, and find its note database; see
+   `:help hunknotes-install`.
 
 ## Cutting a release
 
-1. Merge the reviewed commit to `main`.
-2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
-3. Create the GitHub release from the tag, with the notes generated from the
-   changelog.
+1. Confirm the reviewed, gated commit is on an up-to-date, clean `main`.
+2. Choose the next SemVer version, `vMAJOR.MINOR.PATCH` (first: `v0.1.0`).
+3. `git tag vMAJOR.MINOR.PATCH && git push origin vMAJOR.MINOR.PATCH`
+4. Create the GitHub release from the tag; write notes from the included
+   commits, since there is no changelog.
+5. Verify installation from the tagged release.
 
 ## Versioning and rollback
 
-- Releases are SemVer. The first release is `v0.1.0`.
-- Rollback is uncomplicated: disable the plugin or revert the release; the
-  DuckDB note database is left intact and can be reused.
+- Releases follow SemVer.
+- Rollback: disable the plugin or pin the previous tag; the DuckDB database is
+  untouched and reusable.
 
 ## Deliberately deferred
 
 - Release automation (release-please) and write-scoped tokens are not set up.
-  If adopted later, start a fresh manifest and changelog — do not inherit a
-  predecessor version or automation.

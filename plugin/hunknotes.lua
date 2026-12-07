@@ -1,4 +1,4 @@
--- hunknotes.nvim — file, line, and range notes for DiffBandit in Neovim.
+-- hunknotes.nvim — file, line, and range notes for Neovim.
 if vim.g.loaded_hunknotes then
   return
 end
