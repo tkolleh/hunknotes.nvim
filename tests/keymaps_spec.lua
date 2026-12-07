@@ -17,9 +17,9 @@ describe("hunknotes.keymaps", function()
 
   it("sets buffer-local mappings on content buffers", function()
     keymaps.setup(1, { left_buf = buf, right_buf = buf }, {
-      { mode = "n", lhs = "<localleader>da", desc = "HunkNotes: add note", rhs = function() end },
+      { mode = "n", lhs = "<localleader>ha", desc = "HunkNotes: add note", rhs = function() end },
     })
-    local m = buf_map("n", "<localleader>da")
+    local m = buf_map("n", "<localleader>ha")
     assert.is_not_nil(m.lhs)
     assert.are.same("HunkNotes: add note", m.desc)
   end)
@@ -39,29 +39,29 @@ describe("hunknotes.keymaps", function()
 
   it("removes its mapping and leaves no trace when nothing was displaced", function()
     keymaps.setup(1, { left_buf = buf }, {
-      { mode = "n", lhs = "<localleader>da", desc = "HunkNotes: add note", rhs = function() end },
+      { mode = "n", lhs = "<localleader>ha", desc = "HunkNotes: add note", rhs = function() end },
     })
     keymaps.clear(1)
-    assert.is_nil(buf_map("n", "<localleader>da").lhs)
+    assert.is_nil(buf_map("n", "<localleader>ha").lhs)
   end)
 
   it("does not map an invalid buffer", function()
     keymaps.setup(1, { left_buf = 999999 }, {
-      { mode = "n", lhs = "<localleader>da", desc = "x", rhs = function() end },
+      { mode = "n", lhs = "<localleader>ha", desc = "x", rhs = function() end },
     })
-    assert.is_nil(buf_map("n", "<localleader>da").lhs)
+    assert.is_nil(buf_map("n", "<localleader>ha").lhs)
   end)
 
   it("expands <localleader> at definition time, not lookup time", function()
     vim.g.maplocalleader = ","
     keymaps.setup(1, { left_buf = buf }, {
-      { mode = "n", lhs = "<localleader>da", desc = "HunkNotes: add note", rhs = function() end },
+      { mode = "n", lhs = "<localleader>ha", desc = "HunkNotes: add note", rhs = function() end },
     })
     -- The map is keyed to the localleader value in effect at setup time.
-    assert.are.same(",da", buf_map("n", "<localleader>da").lhs)
+    assert.are.same(",ha", buf_map("n", "<localleader>ha").lhs)
     -- Changing maplocalleader afterwards does not re-key the installed map.
     vim.g.maplocalleader = ";"
-    assert.is_nil(buf_map("n", "<localleader>da").lhs)
-    assert.are.same(",da", buf_map("n", ",da").lhs)
+    assert.is_nil(buf_map("n", "<localleader>ha").lhs)
+    assert.are.same(",ha", buf_map("n", ",ha").lhs)
   end)
 end)

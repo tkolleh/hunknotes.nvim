@@ -197,20 +197,23 @@ initial commit.
 While a review is open, hunknotes installs buffer-local mappings on the two
 content panes (the left and right buffers of the diff session):
 
-    <localleader>da    add a line note at the cursor
-    <localleader>da    in Visual mode: add a range note over the selection
-    <localleader>df    add a file note for the active pane
+    <localleader>ha    add a line note at the cursor
+    <localleader>ha    in Visual mode: add a range note over the selection
+    <localleader>hf    add a file note for the active pane
 
 The keys use the <localleader> namespace, so they expand from
-'maplocalleader' when a review opens. The one rule: the expanded prefix key
+'maplocalleader' when a review opens. h is the plugin's initial. A d tail
+collides when 'maplocalleader' matches 'mapleader' (a common setup):
+<leader>d* is busy with debuggers/DAP, diff viewers, todo lists, and more.
+The one rule: the expanded prefix key
 must not be a key DiffBandit maps in its panes. DiffBandit binds its review
 keys buffer-locally with nowait, and a bare press of a mapped key fires
 DiffBandit's action immediately — if that key is also your <localleader>, the
-da/df tail is lost. The fatal single-key pane maps are <Space> (toggle stage),
+ha/hf tail is lost. The fatal single-key pane maps are <Space> (toggle stage),
 q, u, C, and L; <Space> is the one that bites in practice, because a
 mapleader = " " setup often sets maplocalleader = " " too. There is no rule
 that 'mapleader' and 'maplocalleader' must differ — only the prefix key
-matters (the default "\" and "," are safe). Set 'maplocalleader' before
+matters ("\" and "," are both safe). Set 'maplocalleader' before
 opening a review.
 
 Both keys are configurable through setup():
@@ -218,8 +221,8 @@ Both keys are configurable through setup():
 >lua
     require('hunknotes').setup({
       keymaps = {
-        add = '<localleader>da', -- line note (or range note in Visual mode)
-        file = '<localleader>df', -- file note
+        add = '<localleader>ha', -- line note (or range note in Visual mode)
+        file = '<localleader>hf', -- file note
       },
     })
 <

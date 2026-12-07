@@ -132,27 +132,29 @@ content panes:
 
 | Key | Action |
 | --- | --- |
-| `<localleader>da` | Add a line note at the cursor (a range note in Visual mode) |
-| `<localleader>df` | Add a file note for the active pane |
+| `<localleader>ha` | Add a line note at the cursor (a range note in Visual mode) |
+| `<localleader>hf` | Add a file note for the active pane |
 
-They use the `<localleader>` namespace, so they expand from
-`maplocalleader` when a review opens. The one rule: the expanded prefix key
-must not be a key DiffBandit maps in its panes. DiffBandit binds its review
-keys buffer-locally with `nowait`, and a bare press of a mapped key fires
-DiffBandit's action immediately — if that key is also your `<localleader>`,
-the `da`/`df` tail is lost. The fatal single-key pane maps are `<Space>`
-(toggle stage), `q`, `u`, `C`, and `L`; `<Space>` is the one that
-bites in practice, because `mapleader = " "` setups often set
+They use the `<localleader>` namespace, so they expand from `maplocalleader`
+when a review opens. `h` is the plugin's initial. A `d` tail collides when
+`maplocalleader` matches `mapleader` (a common setup): `<leader>d*` is busy
+with debuggers/DAP, diff viewers, todo lists, and more. The one rule: the
+expanded prefix key must not be a key DiffBandit maps in its panes.
+DiffBandit binds its review keys buffer-locally with `nowait`, and a bare
+press of a mapped key fires DiffBandit's action immediately — if that key is
+also your `<localleader>`, the `ha`/`hf` tail is lost. The fatal single-key
+pane maps are `<Space>` (toggle stage), `q`, `u`, `C`, and `L`; `<Space>` is
+the one that bites in practice, because `mapleader = " "` setups often set
 `maplocalleader = " "` too. There is **no** rule that `mapleader` and
-`maplocalleader` must differ — only the prefix key matters (the default
-`\` and `,` are safe). Set `maplocalleader` before opening a review;
-both keys are configurable through `setup()`:
+`maplocalleader` must differ — only the prefix key matters (`\` and `,` are
+both safe). Set `maplocalleader` before opening a review; both keys are
+configurable through `setup()`:
 
 ```lua
 require("hunknotes").setup({
   keymaps = {
-    add = "<localleader>da", -- line note (or range note in Visual mode)
-    file = "<localleader>df", -- file note
+    add = "<localleader>ha", -- line note (or range note in Visual mode)
+    file = "<localleader>hf", -- file note
   },
 })
 ```

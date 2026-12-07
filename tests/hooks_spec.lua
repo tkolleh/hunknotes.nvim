@@ -57,7 +57,13 @@ describe("hunknotes.hooks", function()
 
   local function left_map()
     return vim.api.nvim_buf_call(left_buf, function()
-      return vim.fn.maparg("<localleader>da", "n", false, true)
+      return vim.fn.maparg("<localleader>ha", "n", false, true)
+    end)
+  end
+
+  local function left_file_map()
+    return vim.api.nvim_buf_call(left_buf, function()
+      return vim.fn.maparg("<localleader>hf", "n", false, true)
     end)
   end
 
@@ -69,6 +75,7 @@ describe("hunknotes.hooks", function()
     assert.are.same("test-scope", att.storage_scope)
     assert.are.same("main", att.scope_label)
     assert.is_not_nil(left_map().lhs)
+    assert.is_not_nil(left_file_map().lhs)
     -- the persisted note rendered with its canonical scope attached
     assert.are.same(1, #vim.api.nvim_buf_get_extmarks(left_buf, marks.namespace(), 0, -1, {}))
     assert.are.same("test-scope", store.for_project("test-scope")[1].scope)
@@ -116,6 +123,7 @@ describe("hunknotes.hooks", function()
     assert.is_nil(session.get(1))
     assert.are.same(0, #vim.api.nvim_buf_get_extmarks(left_buf, marks.namespace(), 0, -1, {}))
     assert.is_nil(left_map().lhs)
+    assert.is_nil(left_file_map().lhs)
   end)
 
   it("reopening after review close preserves scope, notes, and monotonic generations", function()
