@@ -145,18 +145,20 @@ local function note_short_sha(note)
   return "?"
 end
 
---- Display-width-aware dotted truncation of a complete row. Unlike the engine
---- helper's tiny-width edge case, widths 1 and 2 never return an overwide "...";
-local function truncate_dotted(text, width)
+--- Display-width-aware dotted truncation of a complete row, split into the
+--- surviving byte prefix and the marker suffix. Unlike the engine helper's tiny
+--- width edge case, widths 1 and 2 never return an overwide "..."; the prefix
+--- always ends on a whole UTF-8 character boundary.
+local function dotted_prefix(text, width)
   width = math.max(0, math.floor(tonumber(width) or 0))
   if width == 0 then
-    return ""
+    return "", ""
   end
   if vim.fn.strdisplaywidth(text) <= width then
-    return text
+    return text, ""
   end
   if width < 3 then
-    return string.rep(".", width)
+    return "", string.rep(".", width)
   end
 
   local marker = "..."
@@ -168,7 +170,70 @@ local function truncate_dotted(text, width)
     end
     result = next_text
   end
-  return result .. marker
+  return result, marker
+end
+
+--- The row's segments in render order, each with its own highlight group. The
+--- trailing note text carries no group: it renders in the window's Normal.
+local function row_segments(note)
+  note = note or {}
+  local target = note.target or {}
+  return {
+    {
+      text = target_label(target),
+      hl_group = (target.kind == "line" or target.kind == "range")
+        and "HunkNotesBrowserTarget" or "HunkNotesBrowserMuted",
+    },
+    { text = " (", hl_group = "HunkNotesBrowserMuted" },
+    {
+      text = note_short_sha(note),
+      hl_group = note.commit_sha ~= nil and "HunkNotesBrowserSha" or "HunkNotesBrowserMuted",
+    },
+    { text = "): ", hl_group = "HunkNotesBrowserMuted" },
+    { text = one_line(note.text) },
+  }
+end
+
+--- Render one file/line/range note as its exact row text plus the byte spans of
+--- every highlighted segment. Span columns are 0-based bytes, end exclusive;
+--- each segment's span is clipped to the surviving truncation prefix, and the
+--- dotted marker gets one muted span of its own.
+---@param note table
+---@param width number
+---@return table { text: string, spans: { col: number, end_col: number, hl_group: string }[] }
+function M.build_row(note, width)
+  local segments = row_segments(note)
+  local parts = {}
+  for _, segment in ipairs(segments) do
+    parts[#parts + 1] = segment.text
+  end
+  local prefix, suffix = dotted_prefix(table.concat(parts), width)
+  local prefix_len = #prefix
+
+  local spans = {}
+  local col = 0
+  for _, segment in ipairs(segments) do
+    local start_col = col
+    col = col + #segment.text
+    if segment.hl_group and start_col < prefix_len then
+      local end_col = math.min(col, prefix_len)
+      if end_col > start_col then
+        spans[#spans + 1] = {
+          col = start_col,
+          end_col = end_col,
+          hl_group = segment.hl_group,
+        }
+      end
+    end
+  end
+  if suffix ~= "" then
+    spans[#spans + 1] = {
+      col = prefix_len,
+      end_col = prefix_len + #suffix,
+      hl_group = "HunkNotesBrowserMuted",
+    }
+  end
+  return { text = prefix .. suffix, spans = spans }
 end
 
 --- Render one file/line/range note within the supplied display-cell width.
@@ -176,10 +241,7 @@ end
 ---@param width number
 ---@return string
 function M.row_text(note, width)
-  note = note or {}
-  local row = string.format("%s (%s): %s",
-    target_label(note.target), note_short_sha(note), one_line(note.text))
-  return truncate_dotted(row, width)
+  return M.build_row(note, width).text
 end
 
 --- True exactly for resolved notes.
@@ -1139,16 +1201,31 @@ end
 local function build_list(state, width)
   local lines = { "HunkNotes (" .. #state.ordered_notes .. ")" }
   local marks = {
-    { row = 0, col = 0, end_col = #lines[1], hl_group = "Title" },
+    {
+      row = 0,
+      col = 0,
+      end_col = #lines[1],
+      hl_group = "HunkNotesBrowserHeader",
+      priority = 100,
+    },
   }
   for index, note in ipairs(state.ordered_notes) do
-    local text = M.row_text(note, width)
-    lines[#lines + 1] = text
+    local row = M.build_row(note, width)
+    lines[#lines + 1] = row.text
+    for _, span in ipairs(row.spans) do
+      marks[#marks + 1] = {
+        row = index,
+        col = span.col,
+        end_col = span.end_col,
+        hl_group = span.hl_group,
+        priority = 100,
+      }
+    end
     if M.row_strikethrough(note) then
       marks[#marks + 1] = {
         row = index,
         col = 0,
-        end_col = #text,
+        end_col = #row.text,
         hl_group = "HunkNotesResolved",
         priority = 200,
       }
@@ -1156,7 +1233,12 @@ local function build_list(state, width)
   end
   if #state.ordered_notes == 0 then
     lines[#lines + 1] = "No notes"
-    marks[#marks + 1] = { row = 1, col = 0, end_col = #lines[2], hl_group = "Comment" }
+    marks[#marks + 1] = {
+      row = 1,
+      col = 0,
+      end_col = #lines[2],
+      hl_group = "HunkNotesBrowserEmpty",
+    }
   end
   return lines, marks
 end
@@ -1180,7 +1262,7 @@ local function set_list_content(runtime, state, width)
       })
     end
     keyhelp.place_hint(buf, runtime.ns, 0,
-      keyhelp.hint(runtime.config.keys and runtime.config.keys.help))
+      keyhelp.hint(runtime.config.keys and runtime.config.keys.help), "HunkNotesBrowserHint")
   end)
   local restored, restore_err = pcall(vim.api.nvim_set_option_value,
     "modifiable", was_modifiable, { buf = buf })
@@ -1703,21 +1785,112 @@ function M.selected_note(scope, win)
   return note and copy(note) or nil
 end
 
-local function set_window_options(win, compose)
+--- 'fillchars' for every browser window: the user's global value plus an
+--- invisible end-of-buffer placeholder, serialized deterministically.
+local function window_fillchars()
+  local chars = vim.opt_global.fillchars:get()
+  chars.eob = " "
+  local parts = {}
+  for key, value in pairs(chars) do
+    if value ~= nil and tostring(value) ~= "" then
+      parts[#parts + 1] = key .. ":" .. tostring(value)
+    end
+  end
+  table.sort(parts)
+  return table.concat(parts, ",")
+end
+
+local PANEL_WINHL = "Normal:HunkNotesBrowserNormal,NormalNC:HunkNotesBrowserNormal,"
+  .. "CursorLine:HunkNotesBrowserCursorLine,"
+  .. "WinSeparator:HunkNotesBrowserSeparator,VertSplit:HunkNotesBrowserSeparator"
+
+local ROLE_WINHL = {
+  list = PANEL_WINHL,
+  preview = PANEL_WINHL .. ",WinBar:HunkNotesBrowserWinBar,WinBarNC:HunkNotesBrowserWinBarNC",
+  compose = PANEL_WINHL
+    .. ",WinBar:HunkNotesBrowserWinBarDraft,WinBarNC:HunkNotesBrowserWinBarDraft",
+  detail = PANEL_WINHL,
+}
+
+--- The complete window-local option set for a browser pane role. Pure: the
+--- caller supplies the already-merged 'fillchars' value.
+---@param role "list"|"preview"|"compose"|"detail"
+---@param fillchars string
+---@return table
+local function window_options(role, fillchars)
   local options = {
     number = false,
     relativenumber = false,
-    cursorline = not compose,
-    wrap = compose == true,
-    linebreak = compose == true,
     signcolumn = "no",
     foldcolumn = "0",
-    winfixheight = not compose,
-    winfixwidth = compose == true,
+    foldenable = false,
+    statuscolumn = "",
+    list = false,
+    spell = false,
+    scrolloff = 0,
+    fillchars = fillchars,
+    winhighlight = ROLE_WINHL[role],
   }
-  for name, value in pairs(options) do
-    vim.api.nvim_set_option_value(name, value, { win = win })
+  if role == "list" then
+    options.cursorline = true
+    options.wrap = false
+    options.linebreak = false
+    options.winfixheight = true
+  elseif role == "preview" then
+    options.cursorline = false
+    options.wrap = true
+    options.linebreak = true
+    options.winfixwidth = true
+  elseif role == "compose" then
+    options.cursorline = false
+    options.wrap = true
+    options.linebreak = true
+    options.winfixwidth = true
+  elseif role == "detail" then
+    options.cursorline = false
+    options.wrap = true
+    options.linebreak = true
+    options.winfixheight = true
   end
+  return options
+end
+
+--- Apply one pane role's complete window-local chrome. Winbar text is never
+--- touched here: panel and bar colors come exclusively from 'winhighlight'.
+---@param win number
+---@param role "list"|"preview"|"compose"|"detail"
+local function set_window_options(win, role)
+  local options = window_options(role, window_fillchars())
+  for name, value in pairs(options) do
+    vim.api.nvim_set_option_value(name, value, { scope = "local", win = win })
+  end
+end
+
+--- The compose window role for the browser's current draft state.
+---@param runtime table
+---@return "preview"|"compose"
+local function compose_role(runtime)
+  return runtime.state and runtime.state.draft ~= nil and "compose" or "preview"
+end
+
+--- Re-apply every compose window's full role chrome after a buffer swap.
+--- `nvim_win_set_buf` resets buffer-dependent window-local options (wrap,
+--- linebreak, fillchars, statuscolumn, folds, ...) to the new buffer/global
+--- values, so a swap must reassert the role. Preview and compose share the
+--- same layout values; only their WinBar highlight mapping differs.
+---@param runtime table
+---@return boolean
+local function sync_compose_window_roles(runtime)
+  if not runtime or not runtime.state then
+    return true
+  end
+  local role = compose_role(runtime)
+  for _, win in ipairs(compose_windows(runtime)) do
+    if valid_win(win) then
+      set_window_options(win, role)
+    end
+  end
+  return true
 end
 
 local function make_buffer(name, modifiable, filetype)
@@ -1743,6 +1916,8 @@ local function detail_target(target)
   end
   return ("%s range %d-%d %s"):format(target.side, target.first, target.last, target.path)
 end
+
+local NO_NOTE_SELECTED = "No note selected"
 
 local function escape_winbar(text)
   return (tostring(text or ""):gsub("%%", "%%%%"))
@@ -1799,6 +1974,82 @@ local function set_detail_win(runtime, pane, win)
   end
 end
 
+--- Pure detail-pane content: the selected note's target, then every
+--- same-target note's header and body, separated by "---" only between
+--- matches. Marks are 0-based byte spans; the target value, note ids, authors,
+--- and "[resolved]" tags carry their own colors.
+---@param selected table|nil
+---@param ordered_notes table[]
+---@return table { lines: string[], marks: table[] }
+function M.build_detail(selected, ordered_notes)
+  if selected == nil then
+    return {
+      lines = { NO_NOTE_SELECTED },
+      marks = {
+        {
+          row = 0,
+          col = 0,
+          end_col = #NO_NOTE_SELECTED,
+          hl_group = "HunkNotesBrowserEmpty",
+        },
+      },
+    }
+  end
+
+  local label = "Target: "
+  local lines = { label .. detail_target(selected.target) }
+  local marks = {
+    { row = 0, col = 0, end_col = #label, hl_group = "HunkNotesBrowserMuted" },
+    { row = 0, col = #label, end_col = #lines[1], hl_group = "HunkNotesBrowserAccent" },
+  }
+
+  local matches = {}
+  for _, note in ipairs(ordered_notes or {}) do
+    if model.targets_equal(note.target, selected.target) then
+      matches[#matches + 1] = note
+    end
+  end
+  -- A blank line separates the target from matches only when there are any.
+  if #matches > 0 then
+    lines[#lines + 1] = ""
+  end
+  for index, note in ipairs(matches) do
+    if index > 1 then
+      lines[#lines + 1] = "---"
+      marks[#marks + 1] = {
+        row = #lines - 1,
+        col = 0,
+        end_col = #"---",
+        hl_group = "HunkNotesBrowserMuted",
+      }
+    end
+    local head = ("Note %s — %s"):format(note.id, note.author)
+    local row = #lines
+    lines[#lines + 1] = head .. (note.resolved and " [resolved]" or "")
+    local id_end = #("Note " .. tostring(note.id))
+    marks[#marks + 1] = { row = row, col = 0, end_col = id_end, hl_group = "HunkNotesBrowserSha" }
+    marks[#marks + 1] = {
+      row = row,
+      col = id_end,
+      end_col = #head,
+      hl_group = "HunkNotesBrowserMuted",
+    }
+    if note.resolved then
+      marks[#marks + 1] = {
+        row = row,
+        col = #head,
+        end_col = #head + #" [resolved]",
+        hl_group = "HunkNotesResolved",
+        priority = 200,
+      }
+    end
+    for _, line in ipairs(compose.lines(note.text)) do
+      lines[#lines + 1] = line
+    end
+  end
+  return { lines = lines, marks = marks }
+end
+
 sync_detail = function(runtime)
   if not runtime.state.detail_visible then
     keyhelp.close_for(runtime.detail_buf)
@@ -1821,23 +2072,8 @@ sync_detail = function(runtime)
   if select_err then
     return nil, select_err
   end
-  local lines = {}
-  if not selected then
-    lines = { "No note selected" }
-  else
-    lines = { "Target: " .. detail_target(selected.target), "" }
-    for _, note in ipairs(runtime.state.ordered_notes) do
-      if model.targets_equal(note.target, selected.target) then
-        lines[#lines + 1] = ("Note %s — %s%s"):format(note.id, note.author,
-          note.resolved and " [resolved]" or "")
-        for _, line in ipairs(compose.lines(note.text)) do
-          lines[#lines + 1] = line
-        end
-        lines[#lines + 1] = "---"
-      end
-    end
-    lines[#lines] = nil
-  end
+  local detail = M.build_detail(selected, runtime.state.ordered_notes)
+  local lines = detail.lines
 
   if not valid_buf(runtime.detail_buf) then
     runtime.detail_buf = make_buffer("hunknotes://" .. runtime.key .. "/"
@@ -1847,6 +2083,15 @@ sync_detail = function(runtime)
   vim.api.nvim_set_option_value("modifiable", true, { buf = runtime.detail_buf })
   vim.api.nvim_buf_set_lines(runtime.detail_buf, 0, -1, false, lines)
   vim.api.nvim_set_option_value("modifiable", false, { buf = runtime.detail_buf })
+  pcall(vim.api.nvim_buf_clear_namespace, runtime.detail_buf, runtime.ns, 0, -1)
+  for _, mark in ipairs(detail.marks) do
+    pcall(vim.api.nvim_buf_set_extmark, runtime.detail_buf, runtime.ns, mark.row,
+      mark.col, {
+        end_col = mark.end_col,
+        hl_group = mark.hl_group,
+        priority = mark.priority,
+      })
+  end
 
   if not shows(pane.detail_win, runtime.detail_buf) then
     close_window(pane.detail_win)
@@ -1856,7 +2101,7 @@ sync_detail = function(runtime)
       height = math.min(10, math.max(3, #lines + 1)),
     })
     set_detail_win(runtime, pane, win)
-    set_window_options(win, false)
+    set_window_options(win, "detail")
   end
   if not runtime.detail_mapped then
     map_buffer(runtime, runtime.detail_buf, runtime.config.keys.close, function()
@@ -1920,7 +2165,12 @@ sync_preview = function(runtime, force)
     return true
   end
 
-  local lines = shown and compose.lines(shown.text) or { "No note selected" }
+  -- Every cache miss rewrites the preview's own styling: clearing is safe
+  -- because the placeholder mark below is the only mark this namespace paints
+  -- in the preview buffer.
+  pcall(vim.api.nvim_buf_clear_namespace, buf, runtime.ns, 0, -1)
+
+  local lines = shown and compose.lines(shown.text) or { NO_NOTE_SELECTED }
   local body = table.concat(lines, "\n")
   if runtime.preview_body ~= body then
     local was_modifiable = vim.api.nvim_get_option_value("modifiable", { buf = buf })
@@ -1936,6 +2186,12 @@ sync_preview = function(runtime, force)
     if not restored then
       return nil, tostring(restore_err)
     end
+  end
+  if shown == nil then
+    pcall(vim.api.nvim_buf_set_extmark, buf, runtime.ns, 0, 0, {
+      end_col = #NO_NOTE_SELECTED,
+      hl_group = "HunkNotesBrowserEmpty",
+    })
   end
   runtime.preview_note_key = key
   runtime.preview_body = body
@@ -1982,7 +2238,7 @@ open_home = function(runtime, enter)
       win = -1,
       height = height,
     })
-    set_window_options(runtime.list_win, false)
+    set_window_options(runtime.list_win, "list")
   elseif enter then
     vim.api.nvim_set_current_win(runtime.list_win)
   end
@@ -1997,8 +2253,9 @@ open_home = function(runtime, enter)
       win = runtime.list_win,
       width = width,
     })
-    set_window_options(runtime.compose_win, true)
+    set_window_options(runtime.compose_win, compose_role(runtime))
   end
+  sync_compose_window_roles(runtime)
   if runtime.compose_buf then
     mark_draft_visible(runtime)
   end
@@ -2090,8 +2347,9 @@ create_dock = function(runtime, value)
       or (attachment and attachment.generation) or nil,
   }
   runtime.docks[review_tab] = dock
-  set_window_options(list_win, false)
-  set_window_options(dock.compose_win, true)
+  set_window_options(list_win, "list")
+  set_window_options(dock.compose_win, compose_role(runtime))
+  sync_compose_window_roles(runtime)
   if runtime.compose_buf then
     mark_draft_visible(runtime)
   end
@@ -2198,6 +2456,7 @@ local function focus_live_draft(runtime, review_tab)
         return nil, "could not show the live compose draft"
       end
       mark_draft_visible(runtime)
+      sync_compose_window_roles(runtime)
       local _, winbar_err = sync_compose_winbar(runtime, nil, true)
       if winbar_err then
         return nil, winbar_err
@@ -2397,6 +2656,9 @@ close_draft = function(runtime, focus)
       swap_window(win, runtime.preview_buf)
     end
   end
+  -- Styling is best-effort here: a failed option must never skip the teardown
+  -- below, so its error is reported only after all cleanup has run.
+  local styled, style_err = pcall(sync_compose_window_roles, runtime)
   keyhelp.close_for(buf)
   if valid_buf(buf) then
     -- A hidden preserved draft (review close) has bufhidden=hide and needs an
@@ -2422,6 +2684,9 @@ close_draft = function(runtime, focus)
   local _, preview_err = sync_preview(runtime, true)
   if preview_err then
     return nil, preview_err
+  end
+  if not styled then
+    return nil, tostring(style_err)
   end
   return true
 end
@@ -2465,6 +2730,7 @@ rollback_compose_draft = function(runtime, previous_buf)
   end
 
   pcall(vim.cmd, "stopinsert")
+  pcall(sync_compose_window_roles, runtime)
   pcall(sync_compose_winbar, runtime, shown_preview_note(runtime), true)
   local _, preview_err = sync_preview(runtime, true)
   return preview_err
@@ -2664,6 +2930,7 @@ open_draft = function(runtime, pane)
   for _, win in ipairs(compose_windows(runtime)) do
     swap_window(win, buf)
   end
+  sync_compose_window_roles(runtime)
   local _, winbar_err = sync_compose_winbar(runtime, nil, true)
   if winbar_err then
     return nil, winbar_err
