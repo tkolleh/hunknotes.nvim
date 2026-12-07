@@ -9,9 +9,10 @@ CONTENTS                                                        *hunknotes-conte
   4. Notes browser                        |hunknotes-browser|
   5. Export format                        |hunknotes-export|
   6. Commands                             |hunknotes-commands|
-  7. Requirements                         |hunknotes-requirements|
-  8. Installation                         |hunknotes-install|
-  9. Data & safety                        |hunknotes-data|
+  7. Keymaps                              |hunknotes-keymaps|
+  8. Requirements                         |hunknotes-requirements|
+  9. Installation                         |hunknotes-install|
+  10. Data & safety                       |hunknotes-data|
 
 ==============================================================================
 1. Introduction                                               *hunknotes-intro*
@@ -191,7 +192,40 @@ select which notes are visible. A root commit (no parent) reviews the entire
 initial commit.
 
 ==============================================================================
-7. Requirements                                          *hunknotes-requirements*
+7. Keymaps                                                  *hunknotes-keymaps*
+
+While a review is open, hunknotes installs buffer-local mappings on the two
+content panes (the left and right buffers of the diff session):
+
+    <localleader>da    add a line note at the cursor
+    <localleader>da    in Visual mode: add a range note over the selection
+    <localleader>df    add a file note for the active pane
+
+The keys use the <localleader> namespace, so they expand from
+'maplocalleader' when a review opens. The one rule: the expanded prefix key
+must not be a key DiffBandit maps in its panes. DiffBandit binds its review
+keys buffer-locally with nowait, and a bare press of a mapped key fires
+DiffBandit's action immediately — if that key is also your <localleader>, the
+da/df tail is lost. The fatal single-key pane maps are <Space> (toggle stage),
+q, u, C, and L; <Space> is the one that bites in practice, because a
+mapleader = " " setup often sets maplocalleader = " " too. There is no rule
+that 'mapleader' and 'maplocalleader' must differ — only the prefix key
+matters (the default "\" and "," are safe). Set 'maplocalleader' before
+opening a review.
+
+Both keys are configurable through setup():
+
+>lua
+    require('hunknotes').setup({
+      keymaps = {
+        add = '<localleader>da', -- line note (or range note in Visual mode)
+        file = '<localleader>df', -- file note
+      },
+    })
+<
+
+=============================================================================
+8. Requirements                                          *hunknotes-requirements*
 
 - Neovim 0.11+
 - Git
@@ -199,7 +233,7 @@ initial commit.
 - DiffBandit: https://github.com/tkolleh/diffbandit.nvim
 
 ==============================================================================
-8. Installation                                              *hunknotes-install*
+9. Installation                                              *hunknotes-install*
 
 hunknotes.nvim requires DiffBandit (the diff engine) and the `duckdb` CLI on
 PATH. With lazy.nvim:
@@ -215,7 +249,7 @@ PATH. With lazy.nvim:
 <
 
 ==============================================================================
-9. Data & safety                                                *hunknotes-data*
+10. Data & safety                                               *hunknotes-data*
 
 Notes live under `stdpath('data')/hunknotes/` in one `<project_id>.db` (schema
 v3) per Git project, where `project_id` hashes the canonical project root. Path
