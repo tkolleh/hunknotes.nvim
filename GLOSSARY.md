@@ -36,7 +36,8 @@ The read-only, recency-ordered note list; the left-most pane of the
 
 **Compose pane**:
 The right-most pane of the **Notes browser**. It shows the **Preview buffer**
-while idle and the **Draft buffer** while composing.
+while idle and the **Draft buffer** while composing, with a header reflecting
+the current mode and **Target**.
 _Avoid_: compose buffer (that is the **Draft buffer**, not the pane)
 
 **Preview buffer**:
@@ -46,9 +47,16 @@ cursor; it is never editable.
 _Avoid_: preview window, detail pane
 
 **Draft buffer**:
-The ephemeral editable buffer created on `i` (add) or `e` (edit) and shown in
+The ephemeral editable buffer created when adding or editing a **Note** — via
+`i`/`e` in the **List pane** or from a diff pane (`add`/`file`) — and shown in
 the **Compose pane** while composing. It is closed on every exit path.
 _Avoid_: compose buffer, scratch draft
+
+**Note mark**:
+The configurable end-of-line indicator (default `📝`) shown on a diff pane line
+carrying a line or range **Note** (on the first line of a range). File notes
+have no line and carry no **Note mark**.
+_Avoid_: gutter sign, extmark
 
 **Dirty draft**:
 A **Draft buffer** whose body is non-empty and differs from the edited note's

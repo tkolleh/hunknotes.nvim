@@ -42,10 +42,13 @@ not duplicate mappings or autocmds.
 First commands:
 
     :HunkNotes               open/focus the notes browser (home or review dock)
-    :HunkNotes add           add a line note at the cursor
-    :'<,'>HunkNotes add      add a range note over the selection
-    :HunkNotes file          add a file note for the active pane
+    :HunkNotes add           open a compose draft for a line note at the cursor
+    :'<,'>HunkNotes add      open a compose draft for a range note
+    :HunkNotes file          open a compose draft for a file note
     :HunkNotes export        copy the project's notes as Markdown
+
+`add` and `file` route into the Notes browser Compose pane and require browser
+docking (`browser.dock = true`); they never open an undocked home browser.
 
 ==============================================================================
 3. Note model                                                    *hunknotes-model*
@@ -112,22 +115,29 @@ The read-only list uses buffer-local normal-mode mappings:
     q             Close the notes browser without closing the review.
     g?            Show the live buffer-local key help.
 
-The right-most compose pane alternates between two buffers in one window.
-While idle it shows a read-only preview of the complete text of the note
+The right-most compose pane alternates between two buffers in one window. Its
+winbar always names the current state and target: `Preview: <target>` while
+idle with a highlighted note, plain `Preview` on the header row when no note is
+selected, `New note: <target>` for a list or diff-pane add, and
+`Edit note: <target>` while editing. Paths containing `%` render literally.
+While idle the pane shows a read-only preview of the complete text of the note
 highlighted in the list; the header row shows `No note selected`. `j`/`k`
 refreshes the preview, and it never truncates or reformats multiline text.
 
-`i` and `e` swap in a fresh editable draft buffer. Compose starts in Insert
-mode. `:w` saves through `BufWriteCmd` and restores the preview. Leaving the
-draft buffer saves a dirty draft automatically and closes it without a prompt;
-empty drafts and unchanged edits close silently with no durable write.
-Normal-mode `<Esc>` abandons the draft without writing (press once to leave
-Insert, again to abandon), and `q` (browser close) abandons a live draft.
-Closing a review keeps a live draft hidden; re-docking the same project shows
-it again. An empty `:w` is rejected and leaves the draft open. Add preserves
-the captured target; edit changes only the body and modification time. Visible
-list and mark updates follow durable success. The preview carries only the
-General mappings; draft mappings appear while a draft is live.
+`i`, `e`, and the diff-pane add/file triggers swap in a fresh editable draft
+buffer. Compose starts in Insert mode. Diff-pane triggers require browser
+docking and never open an undocked home browser; when a draft is already live,
+the existing draft is focused and its unsaved text is preserved instead of
+starting a second draft. `:w` saves through `BufWriteCmd` and restores the
+preview. Leaving the draft buffer saves a dirty draft automatically and closes
+it without a prompt; empty drafts and unchanged edits close silently with no
+durable write. Normal-mode `<Esc>` abandons the draft without writing (press
+once to leave Insert, again to abandon), and `q` (browser close) abandons a live
+draft. Closing a review keeps a live draft hidden; re-docking the same project
+shows it again. An empty `:w` is rejected and leaves the draft open. Add
+preserves the captured target; edit changes only the body and modification
+time. Visible list and mark updates follow durable success. The preview carries
+only the General mappings; draft mappings appear while a draft is live.
 
 Docking and cursor-follow are enabled by default. Follow waits 150 ms, runs only
 in the actual focused dock list, and never reads DuckDB on cursor movement.
@@ -145,6 +155,14 @@ Configure them through `setup()`:
 <
 Set `preview = false` to keep the compose pane on the `No note selected`
 placeholder at rest; drafts still work unchanged.
+
+The end-of-line note mark defaults to the memo glyph and is configurable:
+
+>lua
+    require('hunknotes').setup({ mark = '📝' })
+<
+It renders as virtual text at the end of the target line (the first line of a
+range) and never changes DiffBandit's window options, 'signcolumn', or gutter.
 
 ==============================================================================
 5. Export format                                                *hunknotes-export*
@@ -172,9 +190,9 @@ Implemented:
 
     :HunkNotes            open/focus the notes browser (home or review dock)
     :HunkNotes open       open a working-tree diff
-    :HunkNotes add        add a line note at the cursor
-    :'<,'>HunkNotes add   add a range note over the selection
-    :HunkNotes file       add a file note for the active pane
+    :HunkNotes add        open a compose draft for a line note at the cursor
+    :'<,'>HunkNotes add   open a compose draft for a range note
+    :HunkNotes file       open a compose draft for a file note
     :HunkNotes diagnostics  check DuckDB executable and query health (read-only)
     :HunkNotes export     copy the project's notes as Markdown
     :HunkNotes close        close the review without deleting notes
@@ -197,9 +215,13 @@ initial commit.
 While a review is open, hunknotes installs buffer-local mappings on the two
 content panes (the left and right buffers of the diff session):
 
-    <localleader>ha    add a line note at the cursor
-    <localleader>ha    in Visual mode: add a range note over the selection
-    <localleader>hf    add a file note for the active pane
+    <localleader>ha    open a compose draft for a line note at the cursor
+    <localleader>ha    in Visual mode: open a compose draft for a range note
+    <localleader>hf    open a compose draft for a file note for the active pane
+
+The add/file triggers route into the Notes browser Compose pane and require
+browser docking (`browser.dock = true`); they never open an undocked home
+browser.
 
 The keys use the <localleader> namespace, so they expand from
 'maplocalleader' when a review opens. h is the plugin's initial. A d tail

@@ -14,9 +14,11 @@ hunknotes.nvim annotates diffs with file, line, and range notes, then lets you
 find and export them:
 
 - **File, line, and range notes** anchored to the left (source) or right
-  (destination) pane of a diff and rendered as extmarks on the correct pane.
-  Quick adds from the diff: `:HunkNotes add`, `:'<,'>HunkNotes add` (range),
-  and `:HunkNotes file`.
+  (destination) pane of a diff and rendered as end-of-line `📝` marks on the
+  correct pane. From a diff pane, `<localleader>ha` (line, or range in Visual
+  mode), `<localleader>hf`, `:HunkNotes add`, and `:HunkNotes file` open a
+  draft in the Notes browser Compose pane, docked to the review. Browser
+  docking must be enabled.
 - **A notes browser** — bare `:HunkNotes` opens or focuses the project's
   browser: a standalone home window outside a review, or that tab's dock
   inside one. Browse, edit, resolve, delete, and jump from there.
@@ -55,7 +57,10 @@ Compose starts in Insert mode; `:w` saves through `BufWriteCmd`, and
 normal-mode `<Esc>` abandons without writing (press once to leave Insert, again
 to abandon). Empty saves leave the draft open.
 
-The right-most pane alternates between two buffers inside the same window:
+The right-most pane alternates between two buffers inside the same window.
+Its winbar always names the current state and target: `Preview: <target>` while
+idle with a highlighted note, plain `Preview` on the header row, `New note:
+<target>` for a diff-pane or `i` add, and `Edit note: <target>` while editing.
 
 - **Preview (idle, read-only)** — the complete text of the note highlighted in
   the list. `j`/`k` refreshes it; the header row shows `No note selected`.
@@ -66,6 +71,10 @@ The right-most pane alternates between two buffers inside the same window:
   unchanged edits close silently with no write. Normal-mode `<Esc>` and closing
   the browser (`q`) abandon a live draft without saving. Closing a review keeps
   a live draft hidden; re-docking shows it again.
+
+Diff-pane `add`/`file` triggers require `browser.dock = true`: they never open
+an undocked home browser. If a draft is already live, the existing draft is
+focused and its unsaved text is preserved instead of starting a second draft.
 
 The preview carries only the General mappings; draft mappings appear while a
 draft is live.
@@ -91,6 +100,15 @@ require("hunknotes").setup({
 
 Set `preview = false` to keep the compose pane on the `No note selected`
 placeholder at rest; drafts still work unchanged.
+
+The end-of-line note mark is configurable and defaults to the memo glyph:
+
+```lua
+require("hunknotes").setup({ mark = "📝" })
+```
+
+It renders as virtual text at the end of the target line (the first line of a
+range) and never changes DiffBandit's window options, signcolumn, or gutter.
 
 ## Storage & data safety
 
@@ -132,8 +150,11 @@ content panes:
 
 | Key | Action |
 | --- | --- |
-| `<localleader>ha` | Add a line note at the cursor (a range note in Visual mode) |
-| `<localleader>hf` | Add a file note for the active pane |
+| `<localleader>ha` | Open a compose draft for a line note at the cursor (a range note in Visual mode) |
+| `<localleader>hf` | Open a compose draft for a file note for the active pane |
+
+Both keys route into the Notes browser Compose pane and require
+`browser.dock = true`; they never open an undocked home browser.
 
 They use the `<localleader>` namespace, so they expand from `maplocalleader`
 when a review opens. `h` is the plugin's initial. A `d` tail collides when
