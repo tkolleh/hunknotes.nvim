@@ -163,7 +163,12 @@ local function build_lines(sections)
       lines[#lines + 1] = ""
     end
     lines[#lines + 1] = " " .. section.name
-    marks[#marks + 1] = { row = #lines - 1, col = 1, end_col = #lines[#lines], hl = "Title" }
+    marks[#marks + 1] = {
+      row = #lines - 1,
+      col = 1,
+      end_col = #lines[#lines],
+      hl = "HunkNotesHelpSection",
+    }
     for _, row in ipairs(section.rows) do
       local padding = string.rep(" ", math.max(1, key_width - vim.fn.strdisplaywidth(row.keys) + 2))
       lines[#lines + 1] = "   " .. row.keys .. padding .. row.desc .. " "
@@ -171,7 +176,7 @@ local function build_lines(sections)
         row = #lines - 1,
         col = 3,
         end_col = 3 + #row.keys,
-        hl = "Special",
+        hl = "HunkNotesHelpKey",
       }
     end
   end
@@ -180,8 +185,31 @@ local function build_lines(sections)
   end
   lines[#lines + 1] = ""
   lines[#lines + 1] = " q or <Esc> closes this window."
-  marks[#marks + 1] = { row = #lines - 1, col = 0, end_col = #lines[#lines], hl = "Comment" }
+  marks[#marks + 1] = {
+    row = #lines - 1,
+    col = 0,
+    end_col = #lines[#lines],
+    hl = "HunkNotesHelpFooter",
+  }
   return lines, marks
+end
+
+--- Apply the help window's local styling. Styling is best-effort: a failed
+--- option must not turn an opened window into an error.
+---@param win number
+local function style_window(win)
+  local options = {
+    cursorline = true,
+    wrap = false,
+    statuscolumn = "",
+    signcolumn = "no",
+    foldcolumn = "0",
+    winhighlight = "Normal:HunkNotesHelpNormal,FloatBorder:HunkNotesHelpBorder,"
+      .. "FloatTitle:HunkNotesHelpTitle,CursorLine:HunkNotesBrowserCursorLine",
+  }
+  for name, value in pairs(options) do
+    pcall(vim.api.nvim_set_option_value, name, value, { scope = "local", win = win })
+  end
 end
 
 --- Close the currently open help window, if any.
@@ -233,24 +261,29 @@ function M.open(buf, opts)
     pcall(vim.api.nvim_set_option_value, name, value, { buf = help_buf })
   end
 
-  local ok, win = pcall(vim.api.nvim_open_win, help_buf, true, {
+  local win_opts = {
     relative = "editor",
     row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
     width = width,
     height = height,
     style = "minimal",
-    border = "rounded",
     title = " HunkNotes keys" .. (opts.title and (": " .. opts.title) or "") .. " ",
     title_pos = "center",
     zindex = 250,
-  })
+  }
+  -- Native 'winborder' already applies when it is non-empty; only fall back to
+  -- an explicit rounded border for the empty (opt-out) value.
+  if vim.o.winborder == "" then
+    win_opts.border = "rounded"
+  end
+  local ok, win = pcall(vim.api.nvim_open_win, help_buf, true, win_opts)
   if not ok then
     pcall(vim.api.nvim_buf_delete, help_buf, { force = true })
     return nil, win
   end
 
-  pcall(vim.api.nvim_set_option_value, "wrap", false, { win = win })
+  style_window(win)
   local help = { win = win, buf = help_buf, source_buf = buf }
   open_help = help
   local map_opts = { buffer = help_buf, nowait = true, noremap = true, silent = true }
