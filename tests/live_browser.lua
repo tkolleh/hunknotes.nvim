@@ -53,6 +53,7 @@ vim.fn.chdir(tmp)
 require("hunknotes").setup({})
 vim.cmd("runtime plugin/hunknotes.lua")
 local browser = require("hunknotes.browser")
+local commands = require("hunknotes.commands")
 local diff = require("hunknotes.diff")
 local keyhelp = require("hunknotes.util.keyhelp")
 local model = require("hunknotes.model")
@@ -153,11 +154,29 @@ local scope = attachment.scope
 local snapshot = diff.get_session(tab)
 vim.api.nvim_set_current_buf(snapshot.left_buf)
 vim.api.nvim_win_set_cursor(0, { 2, 0 })
-local note, note_err = notes.add(tab, "live resolved note", { author = "tester" })
-ok(note ~= nil, "note persists in the real review: " .. tostring(note_err))
+commands.add(nil)
+local initial_draft = browser.snapshot(scope)
+if not initial_draft or not initial_draft.compose_buf or not initial_draft.docks[1] then
+  error("live browser requires the diff-pane compose draft")
+end
+vim.api.nvim_set_current_win(initial_draft.docks[1].compose_win)
+vim.api.nvim_buf_set_lines(initial_draft.compose_buf, 0, -1, false, { "live resolved note" })
+vim.cmd("write")
+vim.wait(30)
+local note
+for _, value in ipairs(store.for_project(scope.key)) do
+  if value.text == "live resolved note" then
+    note = value
+  end
+end
+ok(note ~= nil, "note persists through the real diff-pane compose flow")
 if not note then
   error("live browser requires a note")
 end
+-- Close the compose-created dock so the rest of this harness exercises the
+-- standalone home browser from a clean lifecycle.
+local initial_closed = assert(browser.close(scope))
+ok(initial_closed.state.lifecycle == "closed", "compose-created browser closes cleanly")
 local resolved = store.resolve(scope.key, note.id, true, os.time())
 ok(resolved ~= nil and resolved.resolved == true, "resolved state persists before browser open")
 

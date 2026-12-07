@@ -45,64 +45,83 @@ describe("hunknotes.notes", function()
     vim.api.nvim_win_set_cursor(0, { line or 1, 0 })
   end
 
-  -- obligation: rule-success.QuickAddingNote
-  it("adds a left line note from the left pane (rename: old path)", function()
+  local function add_at(target, text, opts)
+    return notes.add_target(SCOPE, text, target, vim.tbl_extend("force", { author = "alice" }, opts or {}))
+  end
+
+  it("removes the former non-browser quick-add entry point", function()
+    assert.is_nil(notes.add)
+  end)
+
+  -- obligation: rule-success.StartingComposeFromDiffOpensAndDocksBrowser
+  it("resolves a left line target from the left pane (rename: old path)", function()
     focus(left_buf, 2)
-    local note, err = notes.add(1, "hello", { author = "alice" })
+    local target, err = notes.resolve(1)
     assert.is_nil(err)
-    assert.are.same(model.target_line("old/name.lua", "left", 2), note.target)
+    assert.are.same(model.target_line("old/name.lua", "left", 2), target)
+
+    local note, add_err = add_at(target, "hello")
+    assert.is_nil(add_err)
+    assert.are.same(target, note.target)
     assert.is_not_nil(note.id)
     assert.are.same(1, store.count(SCOPE))
   end)
 
-  it("adds a right line note from the right pane (rename: new path)", function()
+  -- obligation: rule-success.StartingComposeFromDiffOpensAndDocksBrowser
+  it("resolves a right line target from the right pane (rename: new path)", function()
     focus(right_buf, 1)
-    local note, err = notes.add(1, "world", { author = "alice" })
+    local target, err = notes.resolve(1)
     assert.is_nil(err)
-    assert.are.same(model.target_line("new/name.lua", "right", 1), note.target)
+    assert.are.same(model.target_line("new/name.lua", "right", 1), target)
   end)
 
-  it("rejects adding from a panel/gutter buffer", function()
+  -- guarantee: DiffAddAndFileRouteToCompose
+  it("rejects resolving from a panel/gutter buffer", function()
     focus(panel_buf, 1)
-    local note, err = notes.add(1, "x", { author = "alice" })
-    assert.is_nil(note)
+    local target, err = notes.resolve(1)
+    assert.is_nil(target)
     assert.are.same("not on a diff pane", err)
     assert.are.same(0, store.count(SCOPE))
   end)
 
-  it("adds a range note from a selection", function()
+  -- obligation: invariant.NoteTarget.AnchorLinesArePositiveAndOrdered
+  it("normalizes a reversed visual range from the selection", function()
     focus(left_buf, 2)
-    local note, err = notes.add(1, "span", { author = "alice", range = { first = 1, last = 3 } })
+    local target, err = notes.resolve(1, { first = 3, last = 1 })
     assert.is_nil(err)
-    assert.are.same(model.target_range("old/name.lua", "left", 1, 3), note.target)
+    assert.are.same(model.target_range("old/name.lua", "left", 1, 3), target)
   end)
 
-  it("adds a file note for the active pane", function()
+  -- obligation: rule-success.StartingComposeFromDiffOpensAndDocksBrowser
+  it("resolves a file target for the active pane", function()
     focus(right_buf, 1)
-    local note, err = notes.add(1, "file note", { author = "alice", file = true })
+    local target, err = notes.resolve(1, nil, true)
     assert.is_nil(err)
-    assert.are.same(model.target_file("new/name.lua"), note.target)
+    assert.are.same(model.target_file("new/name.lua"), target)
   end)
 
-  -- obligation: rule-failure.QuickAddingNote.1
-  it("rejects empty text", function()
-    focus(left_buf, 1)
-    local note, err = notes.add(1, "", { author = "alice" })
+  it("rejects empty text at the durable add_target boundary", function()
+    local note, err = add_at(model.target_line("old/name.lua", "left", 1), "")
     assert.is_nil(note)
     assert.are.same("empty note", err)
+    assert.are.same(0, store.count(SCOPE))
   end)
 
-  it("renders the added note as a mark", function()
+  -- contract invariant: DiffNoteMarkRendering.LineAndRangeNotesMarkTargetLine
+  it("renders an added target as a mark after refreshing", function()
     focus(left_buf, 2)
-    notes.add(1, "hello", { author = "alice" })
-    local ns = marks.namespace()
-    assert.are.same(1, #vim.api.nvim_buf_get_extmarks(left_buf, ns, 0, -1, {}))
-    assert.are.same(0, #vim.api.nvim_buf_get_extmarks(right_buf, ns, 0, -1, {}))
+    local target = assert(notes.resolve(1))
+    assert(add_at(target, "hello"))
+    marks.refresh(1, snapshot, store.for_project(SCOPE))
+
+    assert.are.same(1, #vim.api.nvim_buf_get_extmarks(left_buf, marks.namespace(), 0, -1, {}))
+    assert.are.same(0, #vim.api.nvim_buf_get_extmarks(right_buf, marks.namespace(), 0, -1, {}))
   end)
 
   it("lists the scope's notes", function()
     focus(left_buf, 2)
-    notes.add(1, "hello", { author = "alice" })
+    local target = assert(notes.resolve(1))
+    assert(add_at(target, "hello"))
     local list, err = notes.list(1)
     assert.is_nil(err)
     assert.are.same(1, #list)
@@ -111,7 +130,8 @@ describe("hunknotes.notes", function()
 
   it("exports the scope's notes as Markdown with path and side", function()
     focus(left_buf, 2)
-    notes.add(1, "hello", { author = "alice" })
+    local target = assert(notes.resolve(1))
+    assert(add_at(target, "hello"))
     local md, err = notes.export_markdown(1)
     assert.is_nil(err)
     assert.matches("old/name.lua", md)
@@ -119,18 +139,14 @@ describe("hunknotes.notes", function()
     assert.matches("hello", md)
   end)
 
-  it("stamps origin metadata from the attachment scope", function()
-    session.capture(1, snapshot, {
-      key = SCOPE,
-      label = "main",
+  it("stamps explicit origin metadata on add_target", function()
+    local origin = {
       branch_name = "main",
       commit_oid = string.rep("d", 40),
       commit_sha = "ddd3333",
-      short_sha = "ddd3333",
-      pinned = false,
-    })
-    focus(left_buf, 2)
-    local note, err = notes.add(1, "from review", { author = "alice" })
+    }
+    local target = model.target_line("old/name.lua", "left", 2)
+    local note, err = add_at(target, "from review", { origin = origin })
     assert.is_nil(err)
     assert.are.same("main", note.branch_name)
     assert.are.same(string.rep("d", 40), note.commit_oid)
@@ -150,19 +166,11 @@ describe("hunknotes.notes", function()
   end)
 
   it("keeps direct add_target without origin nil-origin", function()
-    local note, err = notes.add_target(SCOPE, "no origin", model.target_line("old/name.lua", "left", 1), { author = "alice" })
+    local note, err = add_at(model.target_line("old/name.lua", "left", 1), "no origin")
     assert.is_nil(err)
     assert.is_nil(note.branch_name)
     assert.is_nil(note.commit_oid)
     assert.is_nil(note.commit_sha)
-  end)
-
-  it("keeps notes added outside a review scope nil-origin", function()
-    focus(left_buf, 2)
-    local note, err = notes.add(1, "hello", { author = "alice" })
-    assert.is_nil(err)
-    assert.is_nil(note.branch_name)
-    assert.is_nil(note.commit_oid)
-    assert.is_nil(note.commit_sha)
+    assert.are.same(1, store.count(SCOPE))
   end)
 end)

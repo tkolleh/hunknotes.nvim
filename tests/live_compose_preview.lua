@@ -90,6 +90,10 @@ local function preview_text(opened)
   return table.concat(lines(opened.preview_buf), "\n")
 end
 
+local function winbar(win)
+  return vim.api.nvim_get_option_value("winbar", { win = win })
+end
+
 local function draft_text(opened)
   return table.concat(lines(opened.compose_buf), "\n")
 end
@@ -193,6 +197,44 @@ assert(store.add(scope.key, note("newer-note", "newer first\nnewer second",
   model.target_line("b.txt", "right", 2), 200)))
 ok(#db_notes() == 2, "two notes are durable before the browser opens")
 
+-- 0. The real diff-pane mapping must leave focus in the compose draft after
+-- deferred engine/browser callbacks settle. Regression: the first-open handoff
+-- closed home while focus was transiently on a DiffBandit helper window; its
+-- WinEnter handler deferred focus back to a source pane, whose BufLeave then
+-- cancelled the empty draft.
+local left_win
+for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+  if vim.api.nvim_win_get_buf(win) == snapshot.left_buf then
+    left_win = win
+    break
+  end
+end
+assert(left_win, "real left diff pane is visible")
+vim.api.nvim_set_current_win(left_win)
+vim.api.nvim_win_set_cursor(left_win, { 2, 0 })
+local add_mapping = vim.fn.maparg("<localleader>ha", "n", false, true)
+ok(add_mapping.callback ~= nil, "real <localleader>ha mapping is installed on the diff pane")
+add_mapping.callback()
+local mapped = browser.snapshot(scope)
+ok(mapped and mapped.state.draft ~= nil and mapped.compose_buf ~= nil,
+  "real <localleader>ha opens a draft")
+local mapped_win = live_compose_win(mapped)
+ok(mapped_win ~= nil and vim.api.nvim_get_current_win() == mapped_win,
+  "real <localleader>ha focuses the compose draft immediately")
+vim.wait(100)
+local settled_mapping = browser.snapshot(scope)
+ok(settled_mapping.state.draft ~= nil
+    and settled_mapping.compose_buf == mapped.compose_buf,
+  "the mapped draft survives deferred callbacks")
+mapped_win = live_compose_win(settled_mapping)
+ok(mapped_win ~= nil and vim.api.nvim_get_current_win() == mapped_win,
+  "focus stays in the compose draft after deferred callbacks settle")
+ok(#db_notes() == 2, "deferred callbacks do not turn the empty draft into a note")
+press_current("<Esc>")
+vim.wait(30)
+ok(browser.snapshot(scope).state.draft == nil, "the mapping regression draft cancels")
+browser.reset()
+
 local opened = assert(browser.open(scope, store.for_project(scope.key), {
   context = {
     tabpage = tab,
@@ -229,6 +271,8 @@ ok(vim.api.nvim_get_option_value("buftype", { buf = current.preview_buf }) == "n
   "preview carries the minimal nofile filetype")
 ok(preview_text(current) == "newer first\nnewer second",
   "preview shows the highlighted note's complete multiline text")
+ok(winbar(opened.dock_compose_win) == "Preview: right line 2 b.txt",
+  "idle compose winbar shows Preview and the target")
 
 -- 2. j/k-style cursor movement follows selection.
 vim.api.nvim_win_set_cursor(opened.dock_list_win, { 3, 0 })
@@ -247,6 +291,8 @@ ok(drafting.compose_buf ~= nil and vim.api.nvim_win_get_buf(opened.dock_compose_
   "the draft buffer replaces the preview")
 ok(draft_text(drafting) == "", "the draft starts empty")
 ok(preview_text(drafting) == "newer first\nnewer second", "preview is frozen while drafting")
+ok(winbar(opened.dock_compose_win) == "New note: right line 2 b.txt",
+  "live draft winbar shows New note and the target")
 
 -- 6. Empty :w is rejected and keeps the draft live.
 local before_empty = #db_notes()
@@ -259,6 +305,8 @@ ok(empty_saved.state.draft ~= nil and empty_saved.compose_buf == drafting.compos
 ok(#db_notes() == before_empty, "empty :w writes no durable row")
 ok(vim.api.nvim_win_get_buf(opened.dock_compose_win) == drafting.compose_buf,
   "the rejected draft stays visible")
+ok(winbar(opened.dock_compose_win) == "New note: right line 2 b.txt",
+  "a rejected :w keeps the New note winbar")
 
 -- 5. <Esc> abandons without a write and restores the preview.
 vim.api.nvim_set_current_win(opened.dock_compose_win)
@@ -271,6 +319,8 @@ ok(#db_notes() == before_empty, "<Esc> writes no durable row")
 ok(vim.api.nvim_win_get_buf(opened.dock_compose_win) == escaped.preview_buf,
   "<Esc> restores the preview buffer")
 ok(esc_focused_list, "<Esc> returns focus to the list")
+ok(winbar(opened.dock_compose_win) == "Preview: right line 2 b.txt",
+  "<Esc> restores the Preview winbar")
 
 -- 4. :w saves, refreshes the list, restores the preview, and focuses the list.
 local before_save = #db_notes()
@@ -291,6 +341,8 @@ ok(list_text:find("saved first saved second", 1, true) ~= nil,
   ":w refreshes the list with the saved row")
 ok(preview_text(saved) == "newer first\nnewer second",
   "preview re-renders from the current list row after save")
+ok(winbar(opened.dock_compose_win) == "Preview: right line 2 b.txt",
+  ":w restores the Preview winbar")
 
 -- 7. Dirty BufLeave saves and keeps the author's destination focus.
 local destination = make_destination(opened)
@@ -306,6 +358,8 @@ ok(vim.api.nvim_get_current_win() == destination,
   "dirty BufLeave leaves focus on the author's destination")
 ok(vim.api.nvim_win_get_buf(opened.dock_compose_win) == left.preview_buf,
   "dirty BufLeave restores the preview in place")
+ok(winbar(opened.dock_compose_win) == "Preview: right line 2 b.txt",
+  "dirty BufLeave restores the Preview winbar")
 
 -- 8. Empty and unchanged drafts close silently on BufLeave.
 local before_clean = #db_notes()

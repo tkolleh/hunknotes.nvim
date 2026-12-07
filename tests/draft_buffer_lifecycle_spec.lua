@@ -26,6 +26,10 @@ local function lines(buf)
   return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 end
 
+local function winbar(win)
+  return vim.api.nvim_get_option_value("winbar", { win = win })
+end
+
 describe("hunknotes draft buffer lifecycle", function()
   local scope
   local messages
@@ -595,5 +599,71 @@ describe("hunknotes draft buffer lifecycle", function()
     assert.are.same(draft, vim.api.nvim_win_get_buf(replacement.compose_win))
     assert.are.same("wipe", vim.api.nvim_get_option_value("bufhidden", { buf = draft }))
     assert.are.same("survives review close", redocked.state.draft.body)
+  end)
+
+  -- contract invariant: ComposePaneHeader.DraftHeaderShowsModeAndTarget
+  -- contract invariant: ComposePaneHeader.IdleHeaderShowsPreviewAndTarget
+  it("switches the compose winbar from Preview to New/Edit and restores it", function()
+    local existing = h.note(scope, "existing", 100)
+    existing.text = "existing body"
+    local opened = open_with_notes({ existing })
+    local function preview_header()
+      local current = browser.snapshot(scope)
+      local selected = browser.selected_note(scope, current.list_win)
+      return browser.compose_header(nil, selected)
+    end
+
+    vim.api.nvim_set_current_win(opened.list_win)
+    vim.api.nvim_win_set_cursor(opened.list_win, { 2, 0 })
+    assert.are.same("Preview: left line 4 a.lua", winbar(opened.compose_win))
+
+    invoke(opened.list_buf, "i")
+    local drafting = browser.snapshot(scope)
+    assert.are.same("New note: left line 4 a.lua", winbar(drafting.compose_win))
+    vim.api.nvim_buf_set_lines(drafting.compose_buf, 0, -1, false, { "saved from compose" })
+    vim.cmd("write")
+    vim.wait(30)
+    local saved = browser.snapshot(scope)
+    assert.is_nil(saved.state.draft)
+    assert.are.same(preview_header(), winbar(saved.compose_win))
+    assert.matches("^Preview", winbar(saved.compose_win))
+    assert.are.same(2, store.count(scope.key))
+
+    vim.api.nvim_set_current_win(opened.list_win)
+    vim.api.nvim_win_set_cursor(opened.list_win, { 2, 0 })
+    invoke(opened.list_buf, "e")
+    local editing = browser.snapshot(scope)
+    assert.are.same("Edit note: left line 4 a.lua", winbar(editing.compose_win))
+    invoke(editing.compose_buf, "<Esc>")
+    vim.wait(20)
+    local abandoned = browser.snapshot(scope)
+    assert.is_nil(abandoned.state.draft)
+    assert.are.same(preview_header(), winbar(abandoned.compose_win))
+    assert.matches("^Preview", winbar(abandoned.compose_win))
+  end)
+
+  -- contract invariant: ComposePaneHeader.IdleHeaderShowsPreviewAndTarget
+  -- obligation: rule-success.LeavingDraftSavesNewNote
+  it("restores the preview winbar after a BufLeave save without stealing focus", function()
+    local opened = open_with_notes({ h.note(scope, "existing", 100) })
+    local dest = destination(opened)
+    vim.api.nvim_set_current_win(opened.list_win)
+    vim.api.nvim_win_set_cursor(opened.list_win, { 2, 0 })
+
+    invoke(opened.list_buf, "i")
+    local drafting = browser.snapshot(scope)
+    assert.are.same("New note: left line 4 a.lua", winbar(drafting.compose_win))
+    vim.api.nvim_buf_set_lines(drafting.compose_buf, 0, -1, false, { "left via compose" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = drafting.compose_buf })
+
+    vim.api.nvim_set_current_win(dest)
+    vim.wait(30)
+    local left = browser.snapshot(scope)
+    assert.is_nil(left.state.draft)
+    assert.are.same(dest, vim.api.nvim_get_current_win())
+    local selected = browser.selected_note(scope, left.list_win)
+    assert.are.same(browser.compose_header(nil, selected), winbar(left.compose_win))
+    assert.matches("^Preview", winbar(left.compose_win))
+    assert.are.same(2, store.count(scope.key))
   end)
 end)

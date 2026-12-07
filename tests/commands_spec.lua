@@ -43,11 +43,21 @@ describe("hunknotes command diagnostics surface", function()
     assert.are.same({}, notifications)
   end)
 
-  it("keeps add and file as quick-add commands", function()
+  -- guarantee: DiffAddAndFileRouteToCompose
+  it("routes add, visual-range add, and file to the compose command boundary", function()
     vim.cmd("HunkNotes add")
-    vim.cmd("HunkNotes file")
     assert.is_not_nil(calls.add)
+    assert.is_nil(calls.add.range)
+
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "a", "b", "c" })
+    vim.api.nvim_buf_set_mark(0, "<", 1, 0, {})
+    vim.api.nvim_buf_set_mark(0, ">", 3, 0, {})
+    vim.cmd("'<,'>HunkNotes add")
+    assert.are.same({ first = 1, last = 3 }, calls.add.range)
+
+    vim.cmd("HunkNotes file")
     assert.are.same(1, calls.file)
+    assert.is_nil(calls.list)
   end)
 
   -- obligation: surface-actor.HunkNotesCommands

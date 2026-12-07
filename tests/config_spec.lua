@@ -19,3 +19,20 @@ describe("hunknotes keymap configuration", function()
     assert.are.same("<localleader>hf", config.defaults.keymaps.file)
   end)
 end)
+
+describe("hunknotes mark configuration", function()
+  -- obligation: config-default.mark_icon
+  it("defaults the end-of-line note mark to the memo glyph", function()
+    config.merge({})
+    assert.are.same("📝", config.defaults.mark)
+    assert.are.same("📝", config.get().mark)
+  end)
+
+  -- obligation: config-default.mark_icon
+  it("merges a custom mark over the default", function()
+    local merged = config.merge({ mark = "!" })
+    assert.are.same("!", merged.mark)
+    assert.are.same("!", config.get().mark)
+    config.merge({})
+  end)
+end)
