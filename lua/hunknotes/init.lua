@@ -8,14 +8,10 @@ local M = {}
 
 local config = require("hunknotes.config")
 local diff = require("hunknotes.diff")
+local highlights = require("hunknotes.highlights")
 local hooks = require("hunknotes.hooks")
 
 M.defaults = config.defaults
-
-local function define_highlights()
-  vim.api.nvim_set_hl(0, "HunkNotesMark", { default = true, link = "DiagnosticInfo" })
-  vim.api.nvim_set_hl(0, "HunkNotesResolved", { default = true, strikethrough = true })
-end
 
 local function register_autocmds()
   local ev = diff.EVENTS()
@@ -59,6 +55,13 @@ local function register_autocmds()
       hooks.on_tab_closed()
     end,
   })
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = augroup,
+    desc = "hunknotes: refresh highlight groups",
+    callback = function()
+      highlights.apply()
+    end,
+  })
 end
 
 --- Configure hunknotes. Idempotent: repeated calls do not duplicate autocmds.
@@ -66,7 +69,7 @@ end
 ---@return table M
 function M.setup(opts)
   config.merge(opts)
-  define_highlights()
+  highlights.apply()
   register_autocmds()
   return M
 end
