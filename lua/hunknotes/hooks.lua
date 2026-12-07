@@ -31,9 +31,15 @@ local function keymap_specs()
       lhs = k.add,
       desc = "HunkNotes: add range note",
       rhs = function()
-        local s = vim.fn.getpos("'<")
-        local e = vim.fn.getpos("'>")
-        commands.add({ first = s[2], last = e[2] })
+        -- The visual marks are not set yet while the mapping runs; capture the
+        -- selection directly, then leave visual mode before prompting.
+        local first, last = vim.fn.line("v"), vim.fn.line(".")
+        vim.cmd("normal! "
+          .. vim.api.nvim_replace_termcodes("<Esc>", true, false, true))
+        commands.add({
+          first = math.min(first, last),
+          last = math.max(first, last),
+        })
       end,
     },
     {

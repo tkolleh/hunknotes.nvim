@@ -67,6 +67,32 @@ describe("hunknotes.hooks", function()
     end)
   end
 
+  local function capture_visual_range(cursor, keys)
+    local commands = require("hunknotes.commands")
+    local original_add = commands.add
+    local captured, captured_mode
+    commands.add = function(range)
+      captured = range
+      captured_mode = vim.api.nvim_get_mode().mode
+    end
+
+    vim.api.nvim_win_set_buf(0, right_buf)
+    vim.api.nvim_win_set_cursor(0, { cursor, 0 })
+    -- Stale marks must not be consulted: the mapping reads the live selection.
+    vim.fn.setpos("'<", { 0, 3, 1, 0 })
+    vim.fn.setpos("'>", { 0, 3, 1, 0 })
+    local map = vim.api.nvim_buf_call(right_buf, function()
+      return vim.fn.maparg("<localleader>ha", "v", false, true)
+    end)
+    assert.is_not_nil(map.callback)
+
+    vim.cmd("normal! " .. keys)
+    local ok, call_err = pcall(map.callback)
+    commands.add = original_add
+    assert.is_true(ok, call_err)
+    return captured, captured_mode
+  end
+
   it("on_session_open attaches, loads persisted notes, sets keymaps", function()
     storage.insert("test-scope", model.note("1", "a", "x", model.target_line("a.txt", "left", 1)))
     hooks.on_session_open(snapshot)
@@ -79,6 +105,21 @@ describe("hunknotes.hooks", function()
     -- the persisted note rendered with its canonical scope attached
     assert.are.same(1, #vim.api.nvim_buf_get_extmarks(left_buf, marks.namespace(), 0, -1, {}))
     assert.are.same("test-scope", store.for_project("test-scope")[1].scope)
+  end)
+
+  it("adds a range note from a forward visual selection", function()
+    hooks.on_session_open(snapshot)
+    local captured, captured_mode = capture_visual_range(1, "Vj")
+    assert.are.same({ first = 1, last = 2 }, captured)
+    assert.are.same("n", captured_mode)
+    assert.are.same("n", vim.api.nvim_get_mode().mode)
+  end)
+
+  it("normalizes a reversed visual selection", function()
+    hooks.on_session_open(snapshot)
+    local captured, captured_mode = capture_visual_range(3, "Vk")
+    assert.are.same({ first = 2, last = 3 }, captured)
+    assert.are.same("n", captured_mode)
   end)
 
   it("ignores non-diff sessions", function()
