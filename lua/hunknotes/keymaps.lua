@@ -7,8 +7,9 @@ local M = {}
 local state = {}
 
 --- Look up a buffer-local mapping for `lhs` in `mode` via maparg, with the
---- buffer made current so buffer-local maps are found. Handles `<leader>`
---- expansion. Returns the maparg dict, or nil when absent.
+--- buffer made current so buffer-local maps are found. Handles `<leader>` and
+--- `<localleader>` expansion (maparg expands both at lookup time). Returns the
+--- maparg dict, or nil when absent.
 ---@param bufnr number
 ---@param mode string
 ---@param lhs string

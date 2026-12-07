@@ -57,7 +57,7 @@ describe("hunknotes.hooks", function()
 
   local function left_map()
     return vim.api.nvim_buf_call(left_buf, function()
-      return vim.fn.maparg("<leader>da", "n", false, true)
+      return vim.fn.maparg("<localleader>da", "n", false, true)
     end)
   end
 
